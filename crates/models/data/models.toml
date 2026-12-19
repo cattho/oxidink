@@ -1,0 +1,34 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Oxidink: obra basada en reinkpy (https://codeberg.org/atufi/reinkpy)
+# de Daniel Gerber y colaboradores, y modificada para Oxidink.
+# Véase LICENSE y NOTICE.
+#
+# Base de datos de modelos de Oxidink.
+#
+# IMPORTANTE: las entradas de L220 y L5590 son marcadores de posición. No
+# contienen IDs USB ni direcciones de contadores porque todavía no se han
+# verificado con hardware ni se dispone de permiso explícito para reutilizar
+# datos de terceros. No rellenes estos campos con valores de otras fuentes sin
+# verificarlos con hardware y comprobar su licencia.
+#
+# Esquema de una entrada completa (valores ficticios):
+#
+#   [[models]]
+#   name = "Fabricante Modelo"
+#   source = "verificado con hardware, 2026-01-01"
+#   usb_ids = [{ vendor_id = 0x0000, product_id = 0x0000 }]
+#   counters = [{ name = "waste_ink", address = "0x0000" }]
+
+schema_version = 1
+
+[[models]]
+name = "EPSON L220"
+usb_ids = []
+counters = []
+source = "pendiente de verificación con hardware"
+
+[[models]]
+name = "EPSON L5590"
+usb_ids = []
+counters = []
+source = "pendiente de verificación con hardware"
