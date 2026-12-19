@@ -9,6 +9,7 @@ members = [
     "crates/backend-epson",
     "crates/models",
     "crates/cli",
+    "crates/gui",
 ]
 
 [workspace.package]
