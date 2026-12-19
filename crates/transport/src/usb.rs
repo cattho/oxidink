@@ -19,6 +19,12 @@ use crate::{DeviceHandle, Transport, UsbDevice, UsbDeviceInfo};
 /// Petición `GET_DEVICE_ID` de la clase USB Printer (solo lectura).
 const GET_DEVICE_ID_REQUEST: u8 = 0x00;
 
+/// Petición `GET_PORT_STATUS` de la clase USB Printer (solo lectura).
+const GET_PORT_STATUS_REQUEST: u8 = 0x01;
+
+/// Longitud de la respuesta de `GET_PORT_STATUS` (un byte).
+const PORT_STATUS_RESPONSE_LEN: u16 = 1;
+
 /// Clase USB de impresoras (`bInterfaceClass`).
 const USB_CLASS_PRINTER: u8 = 0x07;
 
@@ -47,9 +53,11 @@ const ACCESS_HINT: &str = "comprueba los permisos USB y que la impresora no est�
 /// Transporte USB real.
 ///
 /// Enumera los dispositivos con `nusb::list_devices` y, para leer la cadena
-/// IEEE 1284, reclama temporalmente la interfaz de clase impresora y envía la
-/// petición estándar `GET_DEVICE_ID` (control IN). No realiza ninguna
-/// transferencia de salida ni escribe en la impresora.
+/// IEEE 1284 o el estado básico del puerto, reclama temporalmente la interfaz
+/// de clase impresora y envía las peticiones estándar `GET_DEVICE_ID` o
+/// `GET_PORT_STATUS` (control IN). En Windows usa primero los IOCTL de solo
+/// lectura del driver `usbprint`. No realiza ninguna transferencia de salida ni
+/// escribe en la impresora.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct UsbTransport;
 
@@ -107,19 +115,47 @@ impl Transport for UsbTransport {
 
         read_via_nusb(info, port)
     }
+
+    fn read_port_status(&self, device: &UsbDevice) -> Result<u8> {
+        let DeviceHandle::Usb(info) = &device.handle else {
+            return Err(CoreError::Transport(
+                "el dispositivo no pertenece a UsbTransport".to_owned(),
+            ));
+        };
+        let port = &device.info.port;
+
+        // En Windows, `usbprint` ofrece un IOCTL de solo lectura para el
+        // estado del puerto; se intenta primero para no reclamar la interfaz.
+        #[cfg(target_os = "windows")]
+        if let Some(status) =
+            oxidink_usbprint::read_port_status(info.vendor_id(), info.product_id())
+        {
+            return Ok(status);
+        }
+
+        read_port_status_via_nusb(info, port)
+    }
 }
 
-/// Lee la identificación mediante `nusb` (WinUSB, libusb o IOKit).
-fn read_via_nusb(info: &DeviceInfo, port: &str) -> Result<String> {
+/// Número de la interfaz de clase impresora del dispositivo.
+fn printer_interface_number(info: &DeviceInfo) -> u8 {
+    info.interfaces()
+        .find(|interface| interface.class() == USB_CLASS_PRINTER)
+        .map_or(0, |interface| interface.interface_number())
+}
+
+/// Abre el dispositivo, reclama temporalmente la interfaz de impresora y
+/// ejecuta `transfer` mientras está reclamada.
+fn with_printer_interface<T>(
+    info: &DeviceInfo,
+    port: &str,
+    transfer: impl FnOnce(&nusb::Interface, u8) -> Result<T>,
+) -> Result<T> {
     let usb_device = info.open().wait().map_err(|error| {
         CoreError::Transport(format!("no se pudo abrir {port}: {error} ({ACCESS_HINT})"))
     })?;
 
-    let interface_number = info
-        .interfaces()
-        .find(|interface| interface.class() == USB_CLASS_PRINTER)
-        .map_or(0, |interface| interface.interface_number());
-
+    let interface_number = printer_interface_number(info);
     let interface = usb_device
         .detach_and_claim_interface(interface_number)
         .wait()
@@ -129,31 +165,62 @@ fn read_via_nusb(info: &DeviceInfo, port: &str) -> Result<String> {
             ))
         })?;
 
-    // `wIndex` lleva el número de interfaz en el byte bajo (la clase USB
-    // Printer define así la interfaz destinataria). WinUSB exige además que
-    // el byte bajo de `index` coincida con la interfaz reclamada.
-    let index = u16::from(interface_number);
+    transfer(&interface, interface_number)
+}
 
-    let response = interface
-        .control_in(
-            ControlIn {
-                control_type: ControlType::Class,
-                recipient: Recipient::Interface,
-                request: GET_DEVICE_ID_REQUEST,
-                value: 0,
-                index,
-                length: MAX_DEVICE_ID_RESPONSE_LEN,
-            },
-            CONTROL_TIMEOUT,
-        )
-        .wait()
-        .map_err(|error| {
-            CoreError::Transport(format!(
-                "fallo al leer la cadena IEEE 1284 de {port}: {error}"
-            ))
-        })?;
+/// Lee la identificación mediante `nusb` (WinUSB, libusb o IOKit).
+fn read_via_nusb(info: &DeviceInfo, port: &str) -> Result<String> {
+    with_printer_interface(info, port, |interface, interface_number| {
+        // `wIndex` lleva el número de interfaz en el byte bajo (la clase USB
+        // Printer define así la interfaz destinataria). WinUSB exige además que
+        // el byte bajo de `index` coincida con la interfaz reclamada.
+        let index = u16::from(interface_number);
 
-    decode_device_id_response(&response)
+        let response = interface
+            .control_in(
+                ControlIn {
+                    control_type: ControlType::Class,
+                    recipient: Recipient::Interface,
+                    request: GET_DEVICE_ID_REQUEST,
+                    value: 0,
+                    index,
+                    length: MAX_DEVICE_ID_RESPONSE_LEN,
+                },
+                CONTROL_TIMEOUT,
+            )
+            .wait()
+            .map_err(|error| {
+                CoreError::Transport(format!(
+                    "fallo al leer la cadena IEEE 1284 de {port}: {error}"
+                ))
+            })?;
+
+        decode_device_id_response(&response)
+    })
+}
+
+/// Lee el estado básico del puerto mediante `nusb`.
+fn read_port_status_via_nusb(info: &DeviceInfo, port: &str) -> Result<u8> {
+    with_printer_interface(info, port, |interface, interface_number| {
+        let response = interface
+            .control_in(
+                ControlIn {
+                    control_type: ControlType::Class,
+                    recipient: Recipient::Interface,
+                    request: GET_PORT_STATUS_REQUEST,
+                    value: 0,
+                    index: u16::from(interface_number),
+                    length: PORT_STATUS_RESPONSE_LEN,
+                },
+                CONTROL_TIMEOUT,
+            )
+            .wait()
+            .map_err(|error| {
+                CoreError::Transport(format!("fallo al leer el estado de {port}: {error}"))
+            })?;
+
+        decode_port_status_response(&response)
+    })
 }
 
 /// Lee la identificación con el IOCTL de solo lectura del driver `usbprint`.
@@ -255,6 +322,19 @@ pub fn decode_usbprint_response(response: &[u8]) -> Result<String> {
     }
 
     Ok(String::from_utf8_lossy(payload).into_owned())
+}
+
+/// Decodifica la respuesta de la petición estándar `GET_PORT_STATUS`.
+///
+/// # Errors
+///
+/// Devuelve [`CoreError::InvalidData`] si el dispositivo no devuelve ningún
+/// byte de estado.
+pub fn decode_port_status_response(response: &[u8]) -> Result<u8> {
+    response
+        .first()
+        .copied()
+        .ok_or_else(|| CoreError::InvalidData("respuesta GET_PORT_STATUS vacía".to_owned()))
 }
 
 /// Formatea un puerto USB como `usb:<bus>:<dirección>`.
@@ -447,6 +527,26 @@ mod tests {
         ));
         assert!(matches!(
             decode_usbprint_response(&[0, 0, 0]),
+            Err(CoreError::InvalidData(_))
+        ));
+    }
+
+    #[test]
+    fn decodes_port_status_response() {
+        assert_eq!(
+            decode_port_status_response(&[0x18]).expect("debe decodificar"),
+            0x18
+        );
+        assert_eq!(
+            decode_port_status_response(&[0x38]).expect("debe decodificar"),
+            0x38
+        );
+    }
+
+    #[test]
+    fn rejects_empty_port_status_response() {
+        assert!(matches!(
+            decode_port_status_response(&[]),
             Err(CoreError::InvalidData(_))
         ));
     }

@@ -29,14 +29,53 @@ pub struct DetectedPrinter {
     pub error: Option<String>,
 }
 
-/// Estado de la impresora.
+/// Estado básico de la impresora (petición estándar USB Printer Class
+/// `GET_PORT_STATUS` o su equivalente de solo lectura en Windows).
 ///
-/// Tipo provisional: se completará en fases posteriores cuando se implemente
-/// `read_status`.
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
+/// Solo refleja el byte de estado del puerto estándar: sin error, seleccionada
+/// y sin papel. No incluye niveles de tinta, contadores ni errores detallados
+/// de mantenimiento de Epson.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PrinterStatus {
-    /// Respuesta cruda del backend.
-    pub raw: Vec<u8>,
+    /// Byte crudo devuelto por el dispositivo.
+    pub raw: u8,
+    /// Bit 3: la impresora no informa de error (la señal /ERROR es activa a
+    /// nivel bajo).
+    pub not_error: bool,
+    /// Bit 4: impresora seleccionada (en línea).
+    pub selected: bool,
+    /// Bit 5: sin papel.
+    pub paper_empty: bool,
+}
+
+impl PrinterStatus {
+    /// Máscara del bit 3: sin error.
+    pub const NOT_ERROR_MASK: u8 = 0x08;
+    /// Máscara del bit 4: seleccionada / en línea.
+    pub const SELECTED_MASK: u8 = 0x10;
+    /// Máscara del bit 5: sin papel.
+    pub const PAPER_EMPTY_MASK: u8 = 0x20;
+
+    /// Decodifica el byte de estado estándar del puerto USB.
+    ///
+    /// Los bits no definidos se conservan en [`PrinterStatus::raw`] pero no se
+    /// interpretan.
+    #[must_use]
+    pub const fn from_raw(raw: u8) -> Self {
+        Self {
+            raw,
+            not_error: raw & Self::NOT_ERROR_MASK != 0,
+            selected: raw & Self::SELECTED_MASK != 0,
+            paper_empty: raw & Self::PAPER_EMPTY_MASK != 0,
+        }
+    }
+
+    /// Indica si el estado conocido es correcto: en línea, sin error y con
+    /// papel.
+    #[must_use]
+    pub const fn is_ok(&self) -> bool {
+        self.selected && self.not_error && !self.paper_empty
+    }
 }
 
 /// Copia de seguridad de la EEPROM.
@@ -47,4 +86,54 @@ pub struct PrinterStatus {
 pub struct EepromBackup {
     /// Contenido crudo leído de la EEPROM.
     pub bytes: Vec<u8>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn decodes_standard_idle_status() {
+        let status = PrinterStatus::from_raw(0x18);
+
+        assert_eq!(status.raw, 0x18);
+        assert!(status.not_error);
+        assert!(status.selected);
+        assert!(!status.paper_empty);
+        assert!(status.is_ok());
+    }
+
+    #[test]
+    fn decodes_paper_empty_error_and_offline_flags() {
+        let paper_empty = PrinterStatus::from_raw(0x38);
+        assert!(paper_empty.not_error);
+        assert!(paper_empty.selected);
+        assert!(paper_empty.paper_empty);
+        assert!(!paper_empty.is_ok());
+
+        let error = PrinterStatus::from_raw(0x10);
+        assert!(!error.not_error);
+        assert!(error.selected);
+        assert!(!error.paper_empty);
+        assert!(!error.is_ok());
+
+        let offline = PrinterStatus::from_raw(0x08);
+        assert!(offline.not_error);
+        assert!(!offline.selected);
+        assert!(!offline.paper_empty);
+        assert!(!offline.is_ok());
+
+        assert!(!PrinterStatus::from_raw(0x00).is_ok());
+    }
+
+    #[test]
+    fn ignores_reserved_bits_in_known_flags() {
+        let status = PrinterStatus::from_raw(0xD8);
+
+        assert_eq!(status.raw, 0xD8);
+        assert!(status.not_error);
+        assert!(status.selected);
+        assert!(!status.paper_empty);
+        assert!(status.is_ok());
+    }
 }

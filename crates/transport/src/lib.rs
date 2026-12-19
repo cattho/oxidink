@@ -7,21 +7,25 @@
 //! Transportes de bajo nivel para Oxidink.
 //!
 //! Este crate define la abstracción [`Transport`] que usan los backends para
-//! descubrir dispositivos USB y leer su cadena IEEE 1284. Incluye:
+//! descubrir dispositivos USB, leer su cadena IEEE 1284 y consultar el estado
+//! básico del puerto. Incluye:
 //!
 //! - [`UsbTransport`]: implementación real sobre [`nusb`], solo lectura.
 //! - [`MockTransport`]: implementación simulada para pruebas sin impresora.
 //!
-//! La Fase 1 no expone ninguna operación de escritura hacia la impresora: la
-//! única transferencia que se realiza es la petición estándar USB Printer Class
-//! `GET_DEVICE_ID` (transferencia de control IN).
+//! La Fase 1 no expone ninguna operación de escritura hacia la impresora: las
+//! únicas transferencias que se realizan son las peticiones estándar USB
+//! Printer Class `GET_DEVICE_ID` y `GET_PORT_STATUS` (transferencias de control
+//! IN). En Windows se usan primero los IOCTL de solo lectura equivalentes del
+//! driver `usbprint`.
 
 mod mock;
 mod usb;
 
 pub use mock::MockTransport;
 pub use usb::{
-    MAX_DEVICE_ID_RESPONSE_LEN, UsbTransport, decode_device_id_response, decode_usbprint_response,
+    MAX_DEVICE_ID_RESPONSE_LEN, UsbTransport, decode_device_id_response,
+    decode_port_status_response, decode_usbprint_response,
 };
 
 /// Información de un dispositivo USB obtenida durante la enumeración.
@@ -83,6 +87,7 @@ pub(crate) enum DeviceHandle {
     /// Dispositivo simulado para pruebas.
     Mock {
         response: std::result::Result<String, String>,
+        status: std::result::Result<u8, String>,
     },
 }
 
@@ -102,4 +107,12 @@ pub trait Transport {
     /// `GET_DEVICE_ID` (control IN). No se envía ningún comando de escritura,
     /// reseteo ni acceso a EEPROM.
     fn read_ieee1284_id(&self, device: &UsbDevice) -> oxidink_core::Result<String>;
+
+    /// Lee el byte de estado básico del puerto del dispositivo indicado.
+    ///
+    /// La implementación real usa la petición estándar USB Printer Class
+    /// `GET_PORT_STATUS` (control IN) o, en Windows, el IOCTL de solo lectura
+    /// `IOCTL_USBPRINT_GET_LPT_STATUS` del driver `usbprint`. No escribe en la
+    /// impresora ni accede a la EEPROM.
+    fn read_port_status(&self, device: &UsbDevice) -> oxidink_core::Result<u8>;
 }

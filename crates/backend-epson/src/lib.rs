@@ -6,14 +6,16 @@
 
 //! Backend read-only para impresoras Epson.
 //!
-//! En la Fase 1 solo se implementa [`PrinterBackend::detect`]: enumera los
-//! dispositivos USB con Vendor ID de Epson (`0x04b8`) y lee su cadena de
-//! identificación IEEE 1284 mediante [`Transport::read_ieee1284_id`]. Las
-//! operaciones de estado, copia de EEPROM y reseteo heredan la implementación
-//! por defecto de [`PrinterBackend`], que devuelve
+//! En la Fase 1 (solo lectura) se implementan [`PrinterBackend::detect`], que
+//! enumera los dispositivos USB con Vendor ID de Epson (`0x04b8`) y lee su
+//! cadena IEEE 1284, y [`PrinterBackend::read_status`], que consulta el estado
+//! básico del puerto con la petición estándar USB Printer Class
+//! `GET_PORT_STATUS` (o el IOCTL de solo lectura de `usbprint` en Windows). Las
+//! operaciones de copia de EEPROM y reseteo heredan la implementación por
+//! defecto de [`PrinterBackend`], que devuelve
 //! [`oxidink_core::CoreError::Unsupported`] y no envía nada a la impresora.
 
-use oxidink_core::{DetectedPrinter, DeviceId, PrinterBackend, Result};
+use oxidink_core::{CoreError, DetectedPrinter, DeviceId, PrinterBackend, PrinterStatus, Result};
 use oxidink_transport::{Transport, UsbDevice};
 
 /// Vendor ID USB de Seiko Epson Corporation.
@@ -80,6 +82,30 @@ impl<T: Transport> EpsonBackend<T> {
 
         printer
     }
+
+    /// Busca de nuevo el dispositivo USB correspondiente a una impresora
+    /// detectada, por puerto y, si están disponibles, VID/PID.
+    fn find_device(&self, printer: &DetectedPrinter) -> Result<UsbDevice> {
+        let devices = self.transport.discover()?;
+        devices
+            .into_iter()
+            .find(|device| {
+                let info = device.info();
+                info.port == printer.port
+                    && printer
+                        .vendor_id
+                        .is_none_or(|vendor| vendor == info.vendor_id)
+                    && printer
+                        .product_id
+                        .is_none_or(|product| product == info.product_id)
+            })
+            .ok_or_else(|| {
+                CoreError::Transport(format!(
+                    "no se encontró la impresora Epson en el puerto {}",
+                    printer.port
+                ))
+            })
+    }
 }
 
 impl<T: Transport> PrinterBackend for EpsonBackend<T> {
@@ -92,12 +118,23 @@ impl<T: Transport> PrinterBackend for EpsonBackend<T> {
             .map(|device| self.probe(device))
             .collect())
     }
+
+    fn read_status(&self, printer: &DetectedPrinter) -> Result<PrinterStatus> {
+        if printer.vendor_id != Some(EPSON_VENDOR_ID) {
+            return Err(CoreError::Transport(
+                "el dispositivo no es una impresora Epson (VID 04b8)".to_owned(),
+            ));
+        }
+
+        let device = self.find_device(printer)?;
+        let raw = self.transport.read_port_status(&device)?;
+        Ok(PrinterStatus::from_raw(raw))
+    }
 }
 
-// El backend no implementa `read_status`, `backup_eeprom` ni
-// `reset_waste_counter`: en la Fase 1 heredan la implementación por defecto de
-// `PrinterBackend`, que devuelve `CoreError::Unsupported` sin tocar la
-// impresora.
+// El backend no implementa `backup_eeprom` ni `reset_waste_counter`: heredan
+// la implementación por defecto de `PrinterBackend`, que devuelve
+// `CoreError::Unsupported` sin tocar la impresora.
 
 /// Comprueba que el error de una operación no implementada es el esperado.
 #[cfg(test)]
@@ -265,14 +302,111 @@ mod tests {
     }
 
     #[test]
-    fn write_operations_remain_unsupported() {
+    fn reads_basic_idle_status_through_transport() {
+        let info = epson_info("usb:001:004", 0x0001);
+        let transport = MockTransport::new().with_ieee1284_and_status(info, L220_ID, 0x18);
+        let backend = EpsonBackend::new(transport);
+        let printers = backend.detect().expect("detect debe funcionar");
+
+        let status = backend
+            .read_status(&printers[0])
+            .expect("read_status debe funcionar");
+
+        assert_eq!(status, PrinterStatus::from_raw(0x18));
+        assert_eq!(status.raw, 0x18);
+        assert!(status.not_error);
+        assert!(status.selected);
+        assert!(!status.paper_empty);
+        assert!(status.is_ok());
+    }
+
+    #[test]
+    fn decodes_paper_empty_status_and_preserves_raw_byte() {
+        let info = epson_info("usb:001:004", 0x0001);
+        let transport = MockTransport::new().with_ieee1284_and_status(info, L220_ID, 0x38);
+        let backend = EpsonBackend::new(transport);
+        let printers = backend.detect().expect("detect debe funcionar");
+
+        let status = backend
+            .read_status(&printers[0])
+            .expect("read_status debe funcionar");
+
+        assert_eq!(status, PrinterStatus::from_raw(0x38));
+        assert_eq!(status.raw, 0x38);
+        assert!(status.not_error);
+        assert!(status.selected);
+        assert!(status.paper_empty);
+        assert!(!status.is_ok());
+    }
+
+    #[test]
+    fn propagates_status_read_errors() {
+        let transport = MockTransport::new()
+            .with_status_error(epson_info("usb:001:004", 0x0001), "estado no disponible");
+        let backend = EpsonBackend::new(transport);
+        let printers = backend.detect().expect("detect debe funcionar");
+        assert_eq!(printers.len(), 1);
+
+        let error = backend
+            .read_status(&printers[0])
+            .expect_err("read_status debe fallar");
+
+        assert_eq!(
+            error,
+            CoreError::Transport("estado no disponible".to_owned())
+        );
+    }
+
+    #[test]
+    fn reports_missing_device_when_reading_status() {
+        let backend = EpsonBackend::new(MockTransport::new());
+        let printer = DetectedPrinter {
+            port: "usb:001:004".to_owned(),
+            vendor_id: Some(EPSON_VENDOR_ID),
+            product_id: Some(0x0001),
+            manufacturer: None,
+            model: None,
+            raw_device_id: None,
+            error: None,
+        };
+
+        let error = backend
+            .read_status(&printer)
+            .expect_err("read_status debe fallar");
+
+        assert!(matches!(error, CoreError::Transport(message) if message.contains("usb:001:004")));
+    }
+
+    #[test]
+    fn rejects_status_for_non_epson_device() {
+        let backend = EpsonBackend::new(MockTransport::new());
+        let printer = DetectedPrinter {
+            port: "usb:001:004".to_owned(),
+            vendor_id: Some(0x046d),
+            product_id: Some(0xc52b),
+            manufacturer: None,
+            model: None,
+            raw_device_id: None,
+            error: None,
+        };
+
+        let error = backend
+            .read_status(&printer)
+            .expect_err("read_status debe rechazar el dispositivo");
+
+        assert!(
+            matches!(error, CoreError::Transport(message) if message.contains("no es una impresora Epson"))
+        );
+    }
+
+    #[test]
+    fn destructive_operations_remain_unsupported() {
         let transport =
             MockTransport::new().with_ieee1284(epson_info("usb:001:004", 0x0001), L220_ID);
         let backend = EpsonBackend::new(transport);
         let printers = backend.detect().expect("detect debe funcionar");
         let printer = &printers[0];
 
-        assert_unsupported(backend.read_status(printer), "read_status");
         assert_unsupported(backend.backup_eeprom(printer), "backup_eeprom");
         assert_unsupported(backend.reset_waste_counter(printer), "reset_waste_counter");
     }

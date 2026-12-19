@@ -11,11 +11,13 @@ use crate::types::{DetectedPrinter, EepromBackup, PrinterStatus};
 
 /// Backend de un fabricante de impresoras.
 ///
-/// En la Fase 1 (solo lectura) únicamente se implementa [`detect`]. El resto de
-/// operaciones existe para fijar la arquitectura, pero devuelve
+/// En la Fase 1 (solo lectura) se implementan [`detect`] y, en el backend de
+/// Epson, [`read_status`] mediante la petición estándar del puerto USB. El
+/// resto de operaciones existe para fijar la arquitectura, pero devuelve
 /// [`CoreError::Unsupported`] y no realiza ninguna escritura.
 ///
 /// [`detect`]: PrinterBackend::detect
+/// [`read_status`]: PrinterBackend::read_status
 pub trait PrinterBackend {
     /// Enumera y identifica las impresoras compatibles con el backend.
     ///
@@ -24,9 +26,10 @@ pub trait PrinterBackend {
     /// el descubrimiento completo.
     fn detect(&self) -> Result<Vec<DetectedPrinter>>;
 
-    /// Lee el estado de la impresora.
+    /// Lee el estado básico de la impresora.
     ///
-    /// No implementado en la Fase 1.
+    /// Debe ser una operación de solo lectura. La implementación por defecto
+    /// devuelve [`CoreError::Unsupported`].
     fn read_status(&self, _printer: &DetectedPrinter) -> Result<PrinterStatus> {
         Err(CoreError::Unsupported("read_status"))
     }
@@ -61,7 +64,7 @@ mod tests {
     }
 
     #[test]
-    fn future_operations_are_explicitly_unsupported() {
+    fn default_operations_are_explicitly_unsupported() {
         let backend = DummyBackend;
         let printer = DetectedPrinter {
             port: "usb:001:004".to_owned(),

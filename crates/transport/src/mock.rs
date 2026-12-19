@@ -10,11 +10,14 @@ use oxidink_core::{CoreError, Result};
 
 use crate::{DeviceHandle, Transport, UsbDevice, UsbDeviceInfo};
 
+/// Estado estándar en reposo: sin error, seleccionada y con papel (`0x18`).
+const IDLE_PORT_STATUS: u8 = 0x18;
+
 /// Transporte en memoria que simula dispositivos USB.
 ///
 /// Permite probar backends y la CLI sin hardware. Cada dispositivo se registra
-/// con la respuesta IEEE 1284 que devolverá (o con el error de lectura que
-/// simulará).
+/// con la respuesta IEEE 1284 y el estado de puerto que devolverá (o con los
+/// errores que simulará).
 #[derive(Debug, Clone, Default)]
 pub struct MockTransport {
     devices: Vec<MockDevice>,
@@ -25,6 +28,7 @@ pub struct MockTransport {
 struct MockDevice {
     info: UsbDeviceInfo,
     response: std::result::Result<String, String>,
+    status: std::result::Result<u8, String>,
 }
 
 impl MockTransport {
@@ -35,22 +39,66 @@ impl MockTransport {
     }
 
     /// Añade un dispositivo simulado que responde con la cadena IEEE 1284
-    /// indicada.
+    /// indicada y el estado de puerto en reposo (`0x18`).
     #[must_use]
     pub fn with_ieee1284(mut self, info: UsbDeviceInfo, id: impl Into<String>) -> Self {
         self.devices.push(MockDevice {
             info,
             response: Ok(id.into()),
+            status: Ok(IDLE_PORT_STATUS),
+        });
+        self
+    }
+
+    /// Añade un dispositivo simulado con la cadena IEEE 1284 y el estado de
+    /// puerto indicados.
+    #[must_use]
+    pub fn with_ieee1284_and_status(
+        mut self,
+        info: UsbDeviceInfo,
+        id: impl Into<String>,
+        status: u8,
+    ) -> Self {
+        self.devices.push(MockDevice {
+            info,
+            response: Ok(id.into()),
+            status: Ok(status),
         });
         self
     }
 
     /// Añade un dispositivo simulado cuya lectura IEEE 1284 falla con `error`.
+    ///
+    /// El estado de puerto queda en reposo (`0x18`).
     #[must_use]
     pub fn with_read_error(mut self, info: UsbDeviceInfo, error: impl Into<String>) -> Self {
         self.devices.push(MockDevice {
             info,
             response: Err(error.into()),
+            status: Ok(IDLE_PORT_STATUS),
+        });
+        self
+    }
+
+    /// Añade un dispositivo simulado que solo responde a
+    /// [`Transport::read_port_status`] con el byte indicado.
+    #[must_use]
+    pub fn with_port_status(mut self, info: UsbDeviceInfo, status: u8) -> Self {
+        self.devices.push(MockDevice {
+            info,
+            response: Err("lectura IEEE 1284 no configurada".to_owned()),
+            status: Ok(status),
+        });
+        self
+    }
+
+    /// Añade un dispositivo simulado cuya lectura de estado falla con `error`.
+    #[must_use]
+    pub fn with_status_error(mut self, info: UsbDeviceInfo, error: impl Into<String>) -> Self {
+        self.devices.push(MockDevice {
+            info,
+            response: Err("lectura IEEE 1284 no configurada".to_owned()),
+            status: Err(error.into()),
         });
         self
     }
@@ -88,6 +136,7 @@ impl Transport for MockTransport {
                 info: device.info.clone(),
                 handle: DeviceHandle::Mock {
                     response: device.response.clone(),
+                    status: device.status.clone(),
                 },
             })
             .collect())
@@ -95,7 +144,16 @@ impl Transport for MockTransport {
 
     fn read_ieee1284_id(&self, device: &UsbDevice) -> Result<String> {
         match &device.handle {
-            DeviceHandle::Mock { response } => response.clone().map_err(CoreError::Transport),
+            DeviceHandle::Mock { response, .. } => response.clone().map_err(CoreError::Transport),
+            DeviceHandle::Usb(_) => Err(CoreError::Transport(
+                "el dispositivo no pertenece a MockTransport".to_owned(),
+            )),
+        }
+    }
+
+    fn read_port_status(&self, device: &UsbDevice) -> Result<u8> {
+        match &device.handle {
+            DeviceHandle::Mock { status, .. } => status.clone().map_err(CoreError::Transport),
             DeviceHandle::Usb(_) => Err(CoreError::Transport(
                 "el dispositivo no pertenece a MockTransport".to_owned(),
             )),
@@ -150,6 +208,48 @@ mod tests {
         assert_eq!(
             error,
             CoreError::Transport("dispositivo ocupado".to_owned())
+        );
+    }
+
+    #[test]
+    fn returns_idle_status_by_default() {
+        let info = UsbDeviceInfo::new("usb:001:004", 0x04b8, 0x0001);
+        let transport = MockTransport::new().with_ieee1284(info, "MFG:EPSON;MDL:L220 Series;");
+        let devices = transport.discover().expect("discover debe funcionar");
+
+        let status = transport
+            .read_port_status(&devices[0])
+            .expect("la lectura de estado debe funcionar");
+
+        assert_eq!(status, 0x18);
+    }
+
+    #[test]
+    fn returns_registered_port_status() {
+        let info = UsbDeviceInfo::new("usb:001:004", 0x04b8, 0x0001);
+        let transport = MockTransport::new().with_port_status(info, 0x38);
+        let devices = transport.discover().expect("discover debe funcionar");
+
+        let status = transport
+            .read_port_status(&devices[0])
+            .expect("la lectura de estado debe funcionar");
+
+        assert_eq!(status, 0x38);
+    }
+
+    #[test]
+    fn returns_registered_status_error() {
+        let info = UsbDeviceInfo::new("usb:001:004", 0x04b8, 0x0001);
+        let transport = MockTransport::new().with_status_error(info, "sin respuesta de estado");
+        let devices = transport.discover().expect("discover debe funcionar");
+
+        let error = transport
+            .read_port_status(&devices[0])
+            .expect_err("la lectura de estado debe fallar");
+
+        assert_eq!(
+            error,
+            CoreError::Transport("sin respuesta de estado".to_owned())
         );
     }
 

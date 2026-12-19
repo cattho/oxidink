@@ -17,6 +17,14 @@ use windows_sys::Win32::System::IO::DeviceIoControl;
 use winreg::RegKey;
 use winreg::enums::{HKEY_LOCAL_MACHINE, KEY_READ};
 
+/// `IOCTL_USBPRINT_GET_LPT_STATUS` de `usbprint.h`.
+///
+/// `CTL_CODE(FILE_DEVICE_UNKNOWN, USBPRINT_IOCTL_INDEX + 12, METHOD_BUFFERED,
+/// FILE_ANY_ACCESS)` con `FILE_DEVICE_UNKNOWN = 0x22` y
+/// `USBPRINT_IOCTL_INDEX = 0`. Es una operación de solo lectura que devuelve el
+/// byte de estado estándar del puerto.
+const IOCTL_USBPRINT_GET_LPT_STATUS: u32 = 0x0022_0030;
+
 /// `IOCTL_USBPRINT_GET_1284_ID` de `usbprint.h`.
 ///
 /// `CTL_CODE(FILE_DEVICE_UNKNOWN, USBPRINT_IOCTL_INDEX + 13, METHOD_BUFFERED,
@@ -27,6 +35,10 @@ const IOCTL_USBPRINT_GET_1284_ID: u32 = 0x0022_0034;
 /// Tamaño máximo del búfer de salida. La documentación de Microsoft recomienda
 /// no superar 4094 bytes para evitar el error 23 en algunas impresoras.
 const DEVICE_ID_BUFFER_LEN: usize = 4094;
+
+/// La documentación describe un DWORD de salida, aunque el driver devuelve un
+/// único byte de estado; se reserva el DWORD completo y se toma el primer byte.
+const LPT_STATUS_BUFFER_LEN: usize = 4;
 
 const USB_MONITOR_PORTS_KEY: &str =
     r"SYSTEM\CurrentControlSet\Control\Print\Monitors\USB Monitor\Ports";
@@ -41,10 +53,54 @@ const USB_MONITOR_PORTS_KEY: &str =
 /// interfaz o si el IOCTL falla. No escribe en la impresora.
 #[must_use]
 pub fn read_ieee1284_id(vendor_id: u16, product_id: u16) -> Option<Vec<u8>> {
-    let ports = RegKey::predef(HKEY_LOCAL_MACHINE)
-        .open_subkey_with_flags(USB_MONITOR_PORTS_KEY, KEY_READ)
-        .ok()?;
+    for device_path in matching_device_paths(vendor_id, product_id) {
+        if let Some(response) = read_ioctl(
+            &device_path,
+            IOCTL_USBPRINT_GET_1284_ID,
+            DEVICE_ID_BUFFER_LEN,
+        ) {
+            return Some(response);
+        }
+    }
 
+    None
+}
+
+/// Lee el estado básico del puerto de una impresora USB gestionada por
+/// `usbprint`.
+///
+/// Envía `IOCTL_USBPRINT_GET_LPT_STATUS` (solo lectura) a la interfaz de
+/// impresión y devuelve el byte de estado estándar. No escribe en la impresora.
+#[must_use]
+pub fn read_port_status(vendor_id: u16, product_id: u16) -> Option<u8> {
+    for device_path in matching_device_paths(vendor_id, product_id) {
+        if let Some(response) = read_ioctl(
+            &device_path,
+            IOCTL_USBPRINT_GET_LPT_STATUS,
+            LPT_STATUS_BUFFER_LEN,
+        ) {
+            if let Some(&status) = response.first() {
+                return Some(status);
+            }
+        }
+    }
+
+    None
+}
+
+/// Devuelve las rutas de los puertos USB Monitor cuyo `Parent Device Id`
+/// coincide con el VID/PID indicado.
+///
+/// Puede haber entradas obsoletas en el registro; por eso se devuelven todas
+/// para intentar abrirlas en orden hasta que una responda.
+fn matching_device_paths(vendor_id: u16, product_id: u16) -> Vec<String> {
+    let Ok(ports) =
+        RegKey::predef(HKEY_LOCAL_MACHINE).open_subkey_with_flags(USB_MONITOR_PORTS_KEY, KEY_READ)
+    else {
+        return Vec::new();
+    };
+
+    let mut paths = Vec::new();
     for name in ports.enum_keys().flatten() {
         let Ok(port) = ports.open_subkey_with_flags(&name, KEY_READ) else {
             continue;
@@ -55,15 +111,12 @@ pub fn read_ieee1284_id(vendor_id: u16, product_id: u16) -> Option<Vec<u8>> {
         if !parent_matches(&parent, vendor_id, product_id) {
             continue;
         }
-        let Ok(device_path) = port.get_value::<String, _>("Device Path") else {
-            continue;
-        };
-        if let Some(response) = read_device_id(&device_path) {
-            return Some(response);
+        if let Ok(device_path) = port.get_value::<String, _>("Device Path") {
+            paths.push(device_path);
         }
     }
 
-    None
+    paths
 }
 
 /// Comprueba si un `Parent Device Id` de USB Monitor corresponde al VID/PID.
@@ -72,17 +125,21 @@ fn parent_matches(parent: &str, vendor_id: u16, product_id: u16) -> bool {
     parent.to_ascii_uppercase().contains(&wanted)
 }
 
-/// Abre la interfaz `usbprint` y envía el IOCTL de lectura.
-fn read_device_id(device_path: &str) -> Option<Vec<u8>> {
+/// Abre la interfaz `usbprint` con acceso 0 y envía un IOCTL de solo lectura.
+///
+/// No se aporta búfer de entrada y el handle se cierra siempre antes de volver.
+/// Devuelve los bytes escritos por el driver o `None` si algo falla.
+fn read_ioctl(device_path: &str, ioctl: u32, output_len: usize) -> Option<Vec<u8>> {
+    let output_len_u32 = u32::try_from(output_len).ok()?;
     let path: Vec<u16> = std::ffi::OsStr::new(device_path)
         .encode_wide()
         .chain(std::iter::once(0))
         .collect();
 
     // SAFETY: `path` termina en NUL y vive hasta después de la llamada.
-    // Se abre con acceso 0 porque el IOCTL es FILE_ANY_ACCESS y no se leen ni
-    // escriben datos de la impresora. El handle se comprueba y se cierra al
-    // final.
+    // Se abre con acceso 0 porque los IOCTL usados son FILE_ANY_ACCESS y no se
+    // leen ni escriben datos de impresión. El handle se comprueba y se cierra
+    // al final.
     let handle: HANDLE = unsafe {
         CreateFileW(
             path.as_ptr(),
@@ -98,20 +155,20 @@ fn read_device_id(device_path: &str) -> Option<Vec<u8>> {
         return None;
     }
 
-    let mut buffer = vec![0u8; DEVICE_ID_BUFFER_LEN];
+    let mut buffer = vec![0u8; output_len];
     let mut returned = 0u32;
 
     // SAFETY: `handle` es un handle válido abierto arriba; el búfer de salida
-    // es válido para `buffer.len()` bytes y `returned` apunta a una variable
-    // local. El IOCTL solo lee la identificación; no escribe en el dispositivo.
+    // es válido para `output_len` bytes y `returned` apunta a una variable
+    // local. Los IOCTL usados solo leen de la impresora.
     let ok = unsafe {
         DeviceIoControl(
             handle,
-            IOCTL_USBPRINT_GET_1284_ID,
+            ioctl,
             std::ptr::null(),
             0,
             buffer.as_mut_ptr().cast::<c_void>(),
-            u32::try_from(buffer.len()).ok()?,
+            output_len_u32,
             &mut returned,
             std::ptr::null_mut(),
         )
