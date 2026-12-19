@@ -23,7 +23,10 @@ pub(crate) struct MockEeprom {
     memory: Vec<u8>,
     fail_read_at: Option<u16>,
     fail_write_at: Option<u16>,
+    fail_next_write: Option<u16>,
     corrupt_next_write: Option<u16>,
+    read_count: usize,
+    flip_reads_from: Option<usize>,
     write_log: Vec<(u16, u8)>,
 }
 
@@ -35,12 +38,15 @@ impl MockEeprom {
             memory,
             fail_read_at: None,
             fail_write_at: None,
+            fail_next_write: None,
             corrupt_next_write: None,
+            read_count: 0,
+            flip_reads_from: None,
             write_log: Vec::new(),
         }
     }
 
-    fn read(&self, rkey: u16, address: u16) -> Result<u8> {
+    fn read(&mut self, rkey: u16, address: u16) -> Result<u8> {
         if rkey != self.rkey {
             return Err(CoreError::Transport(format!(
                 "clave de lectura incorrecta en la EEPROM simulada (se esperaba 0x{:04x})",
@@ -52,14 +58,25 @@ impl MockEeprom {
                 "fallo de lectura simulado en 0x{address:04x}"
             )));
         }
-        self.memory
+        let completed_reads = self.read_count;
+        self.read_count += 1;
+        let value = self
+            .memory
             .get(usize::from(address))
             .copied()
             .ok_or_else(|| {
                 CoreError::Transport(format!(
                     "dirección 0x{address:04x} fuera de la EEPROM simulada"
                 ))
-            })
+            })?;
+        if self
+            .flip_reads_from
+            .is_some_and(|from| completed_reads >= from)
+        {
+            Ok(value ^ 0xff)
+        } else {
+            Ok(value)
+        }
     }
 
     fn write(&mut self, rkey: u16, wkey: &[u8], address: u16, value: u8) -> Result<()> {
@@ -77,6 +94,12 @@ impl MockEeprom {
         if self.fail_write_at == Some(address) {
             return Err(CoreError::Transport(format!(
                 "fallo de escritura simulado en 0x{address:04x}"
+            )));
+        }
+        if self.fail_next_write == Some(address) {
+            self.fail_next_write = None;
+            return Err(CoreError::Transport(format!(
+                "fallo de escritura simulado (una vez) en 0x{address:04x}"
             )));
         }
         let offset = usize::from(address);
@@ -249,6 +272,18 @@ impl MockTransport {
         self
     }
 
+    /// Hace que la próxima escritura en la dirección indicada falle una sola
+    /// vez en la EEPROM simulada del dispositivo `port`.
+    #[must_use]
+    pub fn failing_next_eeprom_write_at(self, port: &str, address: u16) -> Self {
+        if let Some(eeprom) = self.eeprom_by_port(port).cloned()
+            && let Ok(mut state) = eeprom.lock()
+        {
+            state.fail_next_write = Some(address);
+        }
+        self
+    }
+
     /// Hace que la próxima escritura en la dirección indicada devuelva éxito
     /// pero no modifique la EEPROM simulada, para probar la verificación
     /// posterior.
@@ -262,12 +297,33 @@ impl MockTransport {
         self
     }
 
+    /// Hace que las lecturas posteriores a las primeras `completed_reads`
+    /// devuelvan el byte complementado, para probar lecturas inestables.
+    #[must_use]
+    pub fn flipping_eeprom_reads_from(self, port: &str, completed_reads: usize) -> Self {
+        if let Some(eeprom) = self.eeprom_by_port(port).cloned()
+            && let Ok(mut state) = eeprom.lock()
+        {
+            state.flip_reads_from = Some(completed_reads);
+        }
+        self
+    }
+
     /// Copia del contenido actual de la EEPROM simulada del dispositivo `port`.
     #[must_use]
     pub fn eeprom_bytes(&self, port: &str) -> Option<Vec<u8>> {
         let eeprom = self.eeprom_by_port(port)?;
         let state = eeprom.lock().ok()?;
         Some(state.memory.clone())
+    }
+
+    /// Número de lecturas de bytes completadas en la EEPROM simulada del
+    /// dispositivo `port`.
+    #[must_use]
+    pub fn eeprom_read_count(&self, port: &str) -> usize {
+        self.eeprom_by_port(port)
+            .and_then(|eeprom| eeprom.lock().ok().map(|state| state.read_count))
+            .unwrap_or_default()
     }
 
     /// Direcciones y valores de las escrituras aceptadas por la EEPROM
@@ -350,7 +406,7 @@ impl Transport for MockTransport {
                 _ => CoreError::Transport("el dispositivo no pertenece a MockTransport".to_owned()),
             });
         };
-        let state = eeprom.lock().map_err(|_| {
+        let mut state = eeprom.lock().map_err(|_| {
             CoreError::Transport("el estado de la EEPROM simulada está bloqueado".to_owned())
         })?;
         addresses
