@@ -4,13 +4,22 @@
 // de Daniel Gerber y colaboradores, y modificada para Oxidink.
 // Véase LICENSE y NOTICE.
 
-//! Interfaz gráfica de Oxidink (Fase 1: solo lectura).
+//! Interfaz gráfica de Oxidink (Fase 2: respaldo y reseteo).
 //!
 //! La aplicación arranca y busca impresoras Epson por USB sin pedir comandos
-//! al usuario. Solo realiza operaciones de solo lectura de la Fase 1: enumerar
-//! dispositivos con Vendor ID `0x04b8`, leer su cadena IEEE 1284 y consultar el
-//! estado básico del puerto USB (`GET_PORT_STATUS` o el IOCTL equivalente de
-//! `usbprint` en Windows). No escribe en la impresora ni en su EEPROM.
+//! al usuario. Muestra el estado básico de solo lectura de la Fase 1 y añade
+//! dos operaciones de la Fase 2:
+//!
+//! - **Copia de seguridad verificada** de la EEPROM completa: doble lectura
+//!   coincidente, archivo nuevo en disco, relectura y CRC-32. No escribe en la
+//!   impresora.
+//! - **Reseteo del contador de tinta residual**: exige una copia previa
+//!   verificada, muestra modelo, puerto, operación, cambios y riesgos, pide
+//!   escribir exactamente `RESETEAR` y después escribe solo los bytes
+//!   necesarios, verifica y revierte si algo falla.
+//!
+//! Ninguna operación se autoconfirma y el reseteo no vacía las almohadillas de
+//! tinta residual. Véase `docs/SAFETY.md`.
 
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::thread;
@@ -18,7 +27,10 @@ use std::time::Duration;
 
 use eframe::egui::{self, Color32, CornerRadius, FontId, Frame, Layout, RichText, Stroke, Vec2};
 use oxidink_backend_epson::EpsonBackend;
-use oxidink_core::{DetectedPrinter, PrinterBackend, PrinterStatus};
+use oxidink_core::{
+    DetectedPrinter, EepromBackup, ExplicitConfirmation, PrinterBackend, PrinterStatus,
+    WasteResetOutcome, WasteResetPlan,
+};
 use oxidink_transport::{Transport, UsbTransport};
 
 /// Azul principal de la interfaz.
@@ -54,6 +66,117 @@ struct PrinterEntry {
 /// Resultado de una búsqueda de impresoras, con el estado ya leído y los
 /// errores convertidos a texto para mostrarlos en la interfaz.
 type ScanResult = Result<Vec<PrinterEntry>, String>;
+
+/// Operación en segundo plano en curso.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum JobKind {
+    Backup,
+    PrepareReset,
+    Reset,
+}
+
+impl JobKind {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Backup => "Leyendo la EEPROM dos veces y guardando la copia verificada...",
+            Self::PrepareReset => {
+                "Creando la copia de seguridad y preparando el plan de reseteo..."
+            }
+            Self::Reset => "Escribiendo los cambios y verificando la EEPROM...",
+        }
+    }
+}
+
+/// Resultado enviado desde el hilo de una operación en segundo plano.
+#[derive(Debug)]
+enum JobOutcome {
+    Backup(Result<EepromBackup, String>),
+    Prepare(
+        DetectedPrinter,
+        Result<Box<(EepromBackup, WasteResetPlan)>, String>,
+    ),
+    Reset(Result<WasteResetOutcome, String>),
+}
+
+/// Trabajo en segundo plano que la interfaz sondea en cada fotograma.
+struct Job {
+    kind: JobKind,
+    receiver: Receiver<JobOutcome>,
+}
+
+/// Último resultado que se muestra en la interfaz.
+#[derive(Debug, Clone)]
+enum Report {
+    Backup(EepromBackup),
+    Reset(WasteResetOutcome),
+    Error(String),
+}
+
+/// Acción solicitada desde la tarjeta de una impresora.
+#[derive(Debug, Clone)]
+enum CardAction {
+    Backup(DetectedPrinter),
+    PrepareReset(DetectedPrinter),
+}
+
+/// Datos de la confirmación explícita del reseteo que se muestran en pantalla.
+#[derive(Debug, Clone)]
+struct ResetDialog {
+    printer: DetectedPrinter,
+    backup: EepromBackup,
+    plan: WasteResetPlan,
+    input: String,
+}
+
+/// Comprueba que el texto escrito por la persona usuaria coincide exactamente
+/// con la frase de confirmación (se ignoran solo espacios exteriores).
+fn confirmation_phrase_is_valid(input: &str) -> bool {
+    ExplicitConfirmation::from_user_input(input).is_some()
+}
+
+/// Crea una copia de seguridad verificada de la EEPROM sin escribir en la
+/// impresora.
+fn backup_with<T: Transport>(
+    backend: &EpsonBackend<T>,
+    printer: &DetectedPrinter,
+) -> Result<EepromBackup, String> {
+    backend
+        .backup_eeprom(printer)
+        .map_err(|error| error.to_string())
+}
+
+/// Crea primero la copia de seguridad verificada y prepara el plan de reseteo
+/// sin escribir en la EEPROM.
+fn prepare_reset_with<T: Transport>(
+    backend: &EpsonBackend<T>,
+    printer: &DetectedPrinter,
+) -> Result<(EepromBackup, WasteResetPlan), String> {
+    let backup = backup_with(backend, printer)?;
+    let plan = backend
+        .prepare_waste_reset(printer, &backup)
+        .map_err(|error| error.to_string())?;
+    Ok((backup, plan))
+}
+
+/// Ejecuta el reseteo solo si `input` contiene exactamente la frase de
+/// confirmación; si no, devuelve un error sin escribir.
+fn execute_reset_with<T: Transport>(
+    backend: &EpsonBackend<T>,
+    printer: &DetectedPrinter,
+    backup: &EepromBackup,
+    plan: &WasteResetPlan,
+    input: &str,
+) -> Result<WasteResetOutcome, String> {
+    let confirmation = ExplicitConfirmation::from_user_input(input).ok_or_else(|| {
+        format!(
+            "la confirmación no es válida: escribe exactamente {} para resetear",
+            ExplicitConfirmation::PHRASE
+        )
+    })?;
+    backend
+        .reset_waste_counter(printer, backup, plan, &confirmation)
+        .map_err(|error| error.to_string())
+}
 
 /// Ejecuta la detección de impresoras y la lectura del estado básico con el
 /// transporte indicado. Ambas operaciones son de solo lectura.
@@ -162,6 +285,9 @@ pub struct OxidinkApp {
     scan_error: Option<String>,
     scan: Option<Receiver<ScanResult>>,
     has_scanned: bool,
+    job: Option<Job>,
+    report: Option<Report>,
+    reset_dialog: Option<ResetDialog>,
 }
 
 impl OxidinkApp {
@@ -174,6 +300,9 @@ impl OxidinkApp {
             scan_error: None,
             scan: None,
             has_scanned: false,
+            job: None,
+            report: None,
+            reset_dialog: None,
         };
         app.start_scan();
         app
@@ -208,6 +337,137 @@ impl OxidinkApp {
         });
         self.scan = Some(receiver);
         self.scan_error = None;
+    }
+
+    fn is_busy(&self) -> bool {
+        self.job.is_some()
+    }
+
+    /// Indica si hay una operación o un diálogo que impide iniciar otra.
+    fn is_locked(&self) -> bool {
+        self.is_busy() || self.reset_dialog.is_some()
+    }
+
+    fn start_backup(&mut self, printer: DetectedPrinter, ctx: &egui::Context) {
+        let (sender, receiver) = mpsc::channel();
+        thread::spawn(move || {
+            let backend = EpsonBackend::new(UsbTransport::new());
+            let result = backup_with(&backend, &printer);
+            let _ = sender.send(JobOutcome::Backup(result));
+        });
+        self.job = Some(Job {
+            kind: JobKind::Backup,
+            receiver,
+        });
+        self.report = None;
+        ctx.request_repaint();
+    }
+
+    fn start_prepare_reset(&mut self, printer: DetectedPrinter, ctx: &egui::Context) {
+        let (sender, receiver) = mpsc::channel();
+        thread::spawn(move || {
+            let backend = EpsonBackend::new(UsbTransport::new());
+            let result = prepare_reset_with(&backend, &printer).map(Box::new);
+            let _ = sender.send(JobOutcome::Prepare(printer, result));
+        });
+        self.job = Some(Job {
+            kind: JobKind::PrepareReset,
+            receiver,
+        });
+        self.report = None;
+        ctx.request_repaint();
+    }
+
+    fn start_reset(&mut self, ctx: &egui::Context) {
+        let Some(dialog) = &self.reset_dialog else {
+            return;
+        };
+        let printer = dialog.printer.clone();
+        let backup = dialog.backup.clone();
+        let plan = dialog.plan.clone();
+        let input = dialog.input.clone();
+
+        let (sender, receiver) = mpsc::channel();
+        thread::spawn(move || {
+            let backend = EpsonBackend::new(UsbTransport::new());
+            let result = execute_reset_with(&backend, &printer, &backup, &plan, &input);
+            let _ = sender.send(JobOutcome::Reset(result));
+        });
+        self.job = Some(Job {
+            kind: JobKind::Reset,
+            receiver,
+        });
+        ctx.request_repaint();
+    }
+
+    fn handle_action(&mut self, action: CardAction, ctx: &egui::Context) {
+        match action {
+            CardAction::Backup(printer) => self.start_backup(printer, ctx),
+            CardAction::PrepareReset(printer) => self.start_prepare_reset(printer, ctx),
+        }
+    }
+
+    fn poll_job(&mut self, ctx: &egui::Context) {
+        let Some(job) = &self.job else {
+            return;
+        };
+
+        let outcome = match job.receiver.try_recv() {
+            Ok(outcome) => outcome,
+            Err(TryRecvError::Empty) => {
+                ctx.request_repaint_after(Duration::from_millis(100));
+                return;
+            }
+            Err(TryRecvError::Disconnected) => {
+                let message = format!(
+                    "la operación se interrumpió inesperadamente ({})",
+                    job.kind.label()
+                );
+                self.job = None;
+                self.reset_dialog = None;
+                self.report = Some(Report::Error(message));
+                ctx.request_repaint();
+                return;
+            }
+        };
+        self.job = None;
+
+        match outcome {
+            JobOutcome::Backup(result) => {
+                self.report = Some(match result {
+                    Ok(backup) => Report::Backup(backup),
+                    Err(error) => {
+                        Report::Error(format!("no se pudo crear la copia de seguridad: {error}"))
+                    }
+                });
+            }
+            JobOutcome::Prepare(printer, result) => match result {
+                Ok(prepared) => {
+                    let (backup, plan) = *prepared;
+                    self.report = None;
+                    self.reset_dialog = Some(ResetDialog {
+                        printer,
+                        backup,
+                        plan,
+                        input: String::new(),
+                    });
+                }
+                Err(error) => {
+                    self.report = Some(Report::Error(format!(
+                        "no se pudo preparar el reseteo: {error}"
+                    )));
+                }
+            },
+            JobOutcome::Reset(result) => {
+                self.reset_dialog = None;
+                self.report = Some(match result {
+                    Ok(outcome) => Report::Reset(outcome),
+                    Err(error) => Report::Error(format!("el reseteo no se completó: {error}")),
+                });
+            }
+        }
+
+        ctx.request_repaint();
     }
 
     fn poll_scan(&mut self, ctx: &egui::Context) {
@@ -270,7 +530,7 @@ impl OxidinkApp {
                         );
                     });
                     ui.with_layout(Layout::right_to_left(egui::Align::Center), |ui| {
-                        badge(ui, "Fase 1 · Solo lectura", SUCCESS, SUCCESS_BG);
+                        badge(ui, "Fase 2 · Respaldo y reseteo", SUCCESS, SUCCESS_BG);
                     });
                 });
             });
@@ -287,7 +547,7 @@ impl OxidinkApp {
             .show(ctx, |ui| {
                 ui.label(
                     RichText::new(
-                        "Oxidink es solo lectura en esta fase: no escribe en la impresora ni en su EEPROM.",
+                        "Fase 2: copia de seguridad verificada, reseteo con confirmación explícita y verificación posterior.",
                     )
                     .size(12.0)
                     .color(TEXT),
@@ -295,7 +555,7 @@ impl OxidinkApp {
                 ui.add_space(2.0);
                 ui.label(
                     RichText::new(
-                        "El reseteo de contadores (en fases futuras) no vacía las almohadillas de tinta residual. Uso bajo tu propio riesgo. Oxidink no está afiliado a Seiko Epson Corporation.",
+                        "El reseteo solo pone el contador a cero: no vacía ni sustituye las almohadillas de tinta residual. Uso bajo tu propio riesgo. Oxidink no está afiliado a Seiko Epson Corporation.",
                     )
                     .size(11.5)
                     .color(MUTED),
@@ -310,37 +570,282 @@ impl OxidinkApp {
                 self.render_toolbar(ui);
                 ui.add_space(16.0);
 
-                egui::ScrollArea::vertical()
+                let scanning = self.is_scanning();
+                let operations_enabled = !scanning && !self.is_locked();
+                let scan_error = self.scan_error.clone();
+                let printers = self.printers.clone();
+                let report = self.report.clone();
+
+                let action = egui::ScrollArea::vertical()
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
-                        if let Some(error) = &self.scan_error {
+                        if let Some(error) = &scan_error {
                             search_error_card(ui, error);
                             ui.add_space(12.0);
                         }
 
-                        if self.is_scanning()
-                            && self.printers.is_empty()
-                            && self.scan_error.is_none()
-                        {
+                        if let Some(report) = &report {
+                            report_card(ui, report);
+                            ui.add_space(12.0);
+                        }
+
+                        let mut action = None;
+                        if scanning && printers.is_empty() && scan_error.is_none() {
                             waiting_state(ui);
-                        } else if self.printers.is_empty()
-                            && self.scan_error.is_none()
-                            && !self.is_scanning()
-                        {
+                        } else if printers.is_empty() && scan_error.is_none() && !scanning {
                             empty_state(ui);
                         } else {
-                            for (index, entry) in self.printers.iter().enumerate() {
+                            for (index, entry) in printers.iter().enumerate() {
                                 if index > 0 {
                                     ui.add_space(12.0);
                                 }
-                                printer_card(ui, index, entry);
+                                if let Some(next) =
+                                    printer_card(ui, index, entry, operations_enabled)
+                                {
+                                    action = Some(next);
+                                }
                             }
                         }
 
                         ui.add_space(18.0);
-                        coming_soon(ui);
-                    });
+                        phase_two_help(ui);
+                        action
+                    })
+                    .inner;
+
+                if let Some(action) = action {
+                    self.handle_action(action, ctx);
+                }
             });
+        self.render_reset_dialog(ctx);
+    }
+
+    fn render_reset_dialog(&mut self, ctx: &egui::Context) {
+        if self.reset_dialog.is_none() {
+            return;
+        }
+
+        let busy = self.is_busy();
+        let mut confirm = false;
+        let mut cancel = false;
+
+        if let Some(dialog) = &mut self.reset_dialog {
+            egui::Window::new("Confirmar reseteo del contador")
+                .collapsible(false)
+                .resizable(false)
+                .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+                .show(ctx, |ui| {
+                    ui.set_min_width(480.0);
+                    ui.label(
+                        RichText::new(
+                            "Se va a resetear el contador de tinta residual de la impresora.",
+                        )
+                        .size(15.0)
+                        .strong()
+                        .color(TEXT),
+                    );
+                    ui.add_space(8.0);
+
+                    egui::Grid::new("reset_dialog_fields")
+                        .num_columns(2)
+                        .spacing([16.0, 5.0])
+                        .show(ui, |ui| {
+                            field_row(
+                                ui,
+                                "Modelo",
+                                display_text(dialog.printer.model.as_deref()),
+                            );
+                            ui.end_row();
+                            field_row(ui, "Puerto", &dialog.printer.port);
+                            ui.end_row();
+                            field_row(ui, "Operación", &dialog.plan.description);
+                            ui.end_row();
+                            ui.label(RichText::new("Copia previa").size(13.0).color(MUTED));
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(dialog.backup.path.display().to_string())
+                                        .monospace()
+                                        .size(12.5)
+                                        .color(TEXT),
+                                )
+                                .wrap()
+                                .selectable(true),
+                            );
+                            ui.end_row();
+                            field_row(
+                                ui,
+                                "CRC-32",
+                                &format!("{:#010x} (verificada)", dialog.backup.checksum),
+                            );
+                            ui.end_row();
+                        });
+
+                    ui.add_space(10.0);
+                    let pending: Vec<_> = dialog.plan.pending().collect();
+                    if pending.is_empty() {
+                        ui.label(
+                            RichText::new(
+                                "Cambios pendientes: ninguno (los valores ya coinciden con el objetivo).",
+                            )
+                            .size(13.0)
+                            .color(TEXT),
+                        );
+                    } else {
+                        ui.label(
+                            RichText::new(format!(
+                                "Cambios que se escribirán ({}):",
+                                pending.len()
+                            ))
+                            .size(13.0)
+                            .strong()
+                            .color(TEXT),
+                        );
+                        egui::Grid::new("reset_dialog_changes")
+                            .num_columns(3)
+                            .spacing([18.0, 3.0])
+                            .show(ui, |ui| {
+                                for entry in pending {
+                                    ui.label(
+                                        RichText::new(format!("{:#06x}", entry.address))
+                                            .monospace()
+                                            .size(12.5)
+                                            .color(TEXT),
+                                    );
+                                    ui.label(
+                                        RichText::new(format!(
+                                            "{:#04x} -> {:#04x}",
+                                            entry.current, entry.target
+                                        ))
+                                        .monospace()
+                                        .size(12.5)
+                                        .color(TEXT),
+                                    );
+                                    ui.end_row();
+                                }
+                            });
+                    }
+
+                    ui.add_space(10.0);
+                    Frame::new()
+                        .fill(ERROR_BG)
+                        .stroke(Stroke::new(1.0_f32, ERROR_BORDER))
+                        .corner_radius(6)
+                        .inner_margin(egui::Margin::same(10))
+                        .show(ui, |ui| {
+                            ui.set_min_width(ui.available_width());
+                            ui.label(
+                                RichText::new("Riesgos")
+                                    .size(13.0)
+                                    .strong()
+                                    .color(ERROR),
+                            );
+                            ui.add_space(3.0);
+                            for line in [
+                                "El reseteo solo pone el contador a cero: NO vacía ni sustituye las almohadillas ni el depósito de tinta residual.",
+                                "Si las almohadillas están saturadas, seguir imprimiendo puede provocar derrames de tinta, manchas, fallos eléctricos o daños a la impresora o al entorno.",
+                                "El mantenimiento físico debe realizarlo personal cualificado.",
+                                "Oxidink se ofrece bajo tu propio riesgo y no está afiliado a Seiko Epson Corporation.",
+                            ] {
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(format!("• {line}"))
+                                            .size(12.0)
+                                            .color(ERROR),
+                                    )
+                                    .wrap(),
+                                );
+                            }
+                        });
+
+                    ui.add_space(10.0);
+                    ui.label(
+                        RichText::new(format!(
+                            "Para confirmar, escribe exactamente {} (no se autocompleta):",
+                            ExplicitConfirmation::PHRASE
+                        ))
+                        .size(13.0)
+                        .color(TEXT),
+                    );
+                    ui.add(
+                        egui::TextEdit::singleline(&mut dialog.input)
+                            .hint_text(ExplicitConfirmation::PHRASE)
+                            .desired_width(f32::INFINITY)
+                            .char_limit(64),
+                    );
+
+                    let can_confirm = confirmation_phrase_is_valid(&dialog.input);
+                    if !can_confirm && !dialog.input.is_empty() {
+                        ui.label(
+                            RichText::new(format!(
+                                "El texto no coincide: debe ser exactamente {}.",
+                                ExplicitConfirmation::PHRASE
+                            ))
+                            .size(12.0)
+                            .color(ERROR),
+                        );
+                    }
+
+                    ui.add_space(10.0);
+                    if busy {
+                        ui.horizontal(|ui| {
+                            ui.add(egui::Spinner::new().size(18.0).color(ACCENT));
+                            ui.label(
+                                RichText::new(JobKind::Reset.label())
+                                    .size(12.5)
+                                    .color(MUTED),
+                            );
+                        });
+                        ui.add_space(6.0);
+                    }
+
+                    ui.horizontal(|ui| {
+                        let cancel_button =
+                            egui::Button::new(RichText::new("Cancelar sin escribir").size(14.0))
+                                .corner_radius(CornerRadius::same(8))
+                                .min_size(Vec2::new(170.0, 36.0));
+                        if ui.add_enabled(!busy, cancel_button).clicked() {
+                            cancel = true;
+                        }
+
+                        ui.add_space(8.0);
+                        let confirm_button = egui::Button::new(
+                            RichText::new("Escribir y verificar reseteo")
+                                .size(14.0)
+                                .strong()
+                                .color(Color32::WHITE),
+                        )
+                        .fill(ERROR)
+                        .stroke(Stroke::NONE)
+                        .corner_radius(CornerRadius::same(8))
+                        .min_size(Vec2::new(230.0, 36.0));
+                        if ui
+                            .add_enabled(can_confirm && !busy, confirm_button)
+                            .clicked()
+                        {
+                            confirm = true;
+                        }
+                    });
+
+                    ui.add_space(8.0);
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(
+                                "El reseteo solo pone el contador a cero: no vacía ni sustituye las almohadillas de tinta residual.",
+                            )
+                            .size(11.5)
+                            .color(MUTED),
+                        )
+                        .wrap(),
+                    );
+                });
+        }
+
+        if cancel {
+            self.reset_dialog = None;
+        }
+        if confirm {
+            self.start_reset(ctx);
+        }
     }
 
     fn render_toolbar(&mut self, ui: &mut egui::Ui) {
@@ -361,7 +866,10 @@ impl OxidinkApp {
             .corner_radius(CornerRadius::same(8))
             .min_size(Vec2::new(180.0, 38.0));
 
-            if ui.add_enabled(!self.is_scanning(), button).clicked() {
+            if ui
+                .add_enabled(!self.is_scanning() && !self.is_locked(), button)
+                .clicked()
+            {
                 self.start_scan();
                 ui.ctx().request_repaint();
             }
@@ -373,6 +881,19 @@ impl OxidinkApp {
                     RichText::new("Buscando impresoras Epson conectadas por USB...")
                         .size(13.5)
                         .color(MUTED),
+                );
+            } else if let Some(job) = &self.job {
+                ui.add(egui::Spinner::new().size(20.0).color(ACCENT));
+                ui.label(RichText::new(job.kind.label()).size(13.5).color(MUTED));
+            } else if let Some(dialog) = &self.reset_dialog {
+                ui.label(
+                    RichText::new(format!(
+                        "Confirmación pendiente para {} en {}",
+                        display_text(dialog.printer.model.as_deref()),
+                        dialog.printer.port
+                    ))
+                    .size(13.5)
+                    .color(MUTED),
                 );
             } else if self.has_scanned {
                 let summary = match (&self.scan_error, self.printers.len()) {
@@ -390,6 +911,7 @@ impl OxidinkApp {
 impl eframe::App for OxidinkApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.poll_scan(ctx);
+        self.poll_job(ctx);
         self.render_header(ctx);
         self.render_footer(ctx);
         self.render_body(ctx);
@@ -447,7 +969,7 @@ fn waiting_state(ui: &mut egui::Ui) {
         );
         ui.add_space(4.0);
         ui.label(
-            RichText::new("Solo lectura: no se modifica la impresora.")
+            RichText::new("La búsqueda solo lee datos: no modifica la impresora.")
                 .size(12.5)
                 .color(MUTED),
         );
@@ -505,8 +1027,15 @@ fn search_error_card(ui: &mut egui::Ui, error: &str) {
         });
 }
 
-fn printer_card(ui: &mut egui::Ui, index: usize, entry: &PrinterEntry) {
+fn printer_card(
+    ui: &mut egui::Ui,
+    index: usize,
+    entry: &PrinterEntry,
+    operations_enabled: bool,
+) -> Option<CardAction> {
     let printer = &entry.printer;
+    let mut action = None;
+    let can_operate = operations_enabled && printer.error.is_none();
     card(ui, |ui| {
         ui.horizontal(|ui| {
             ui.label(
@@ -554,6 +1083,46 @@ fn printer_card(ui: &mut egui::Ui, index: usize, entry: &PrinterEntry) {
                 ui.end_row();
             });
 
+        ui.add_space(12.0);
+        ui.horizontal_wrapped(|ui| {
+            let backup_button = egui::Button::new(
+                RichText::new("Crear copia de seguridad")
+                    .size(13.5)
+                    .strong()
+                    .color(Color32::WHITE),
+            )
+            .fill(ACCENT)
+            .stroke(Stroke::NONE)
+            .corner_radius(CornerRadius::same(8))
+            .min_size(Vec2::new(190.0, 34.0));
+            if ui.add_enabled(can_operate, backup_button).clicked() {
+                action = Some(CardAction::Backup(printer.clone()));
+            }
+
+            ui.add_space(8.0);
+            let reset_button = egui::Button::new(
+                RichText::new("Resetear contador...")
+                    .size(13.5)
+                    .strong()
+                    .color(ERROR),
+            )
+            .fill(CARD_BG)
+            .stroke(Stroke::new(1.0_f32, ERROR))
+            .corner_radius(CornerRadius::same(8))
+            .min_size(Vec2::new(180.0, 34.0));
+            if ui.add_enabled(can_operate, reset_button).clicked() {
+                action = Some(CardAction::PrepareReset(printer.clone()));
+            }
+        });
+        ui.add_space(4.0);
+        ui.label(
+            RichText::new(
+                "La copia de seguridad se verifica antes de cualquier escritura. El reseteo exige escribir RESETEAR en el diálogo de confirmación; nunca se confirma solo.",
+            )
+            .size(11.5)
+            .color(MUTED),
+        );
+
         if let Some(error) = &printer.error {
             ui.add_space(12.0);
             Frame::new()
@@ -595,9 +1164,152 @@ fn printer_card(ui: &mut egui::Ui, index: usize, entry: &PrinterEntry) {
             });
         }
     });
+    action
 }
 
-fn coming_soon(ui: &mut egui::Ui) {
+fn success_card(ui: &mut egui::Ui, title: &str, add_contents: impl FnOnce(&mut egui::Ui)) {
+    Frame::new()
+        .fill(Color32::from_rgb(244, 251, 247))
+        .stroke(Stroke::new(1.0_f32, Color32::from_rgb(190, 225, 205)))
+        .corner_radius(10)
+        .inner_margin(egui::Margin::same(14))
+        .show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            ui.label(RichText::new(title).size(15.0).strong().color(SUCCESS));
+            ui.add_space(8.0);
+            add_contents(ui);
+        });
+}
+
+fn path_row(ui: &mut egui::Ui, label: &str, path: &std::path::Path) {
+    ui.label(RichText::new(label).size(13.0).color(MUTED));
+    ui.add(
+        egui::Label::new(
+            RichText::new(path.display().to_string())
+                .monospace()
+                .size(12.5)
+                .color(TEXT),
+        )
+        .wrap()
+        .selectable(true),
+    );
+}
+
+/// Muestra el resultado de la última operación de la Fase 2.
+fn report_card(ui: &mut egui::Ui, report: &Report) {
+    match report {
+        Report::Backup(backup) => {
+            success_card(ui, "Copia de seguridad verificada", |ui| {
+                egui::Grid::new("report_backup")
+                    .num_columns(2)
+                    .spacing([18.0, 5.0])
+                    .show(ui, |ui| {
+                        field_row(ui, "Modelo", &backup.model);
+                        ui.end_row();
+                        field_row(ui, "Puerto", &backup.port);
+                        ui.end_row();
+                        field_row(
+                            ui,
+                            "Rango",
+                            &format!(
+                                "{:#06x}..={:#06x} ({} bytes)",
+                                backup.start,
+                                backup.end,
+                                backup.bytes.len()
+                            ),
+                        );
+                        ui.end_row();
+                        field_row(ui, "CRC-32", &format!("{:#010x}", backup.checksum));
+                        ui.end_row();
+                        path_row(ui, "Archivo", &backup.path);
+                        ui.end_row();
+                    });
+                ui.add_space(6.0);
+                ui.label(
+                    RichText::new(
+                        "Doble lectura coincidente, archivo releído del disco y CRC-32 comprobado. No se escribió nada en la impresora.",
+                    )
+                    .size(12.0)
+                    .color(MUTED),
+                );
+            });
+        }
+        Report::Reset(outcome) => {
+            success_card(ui, "Reseteo completado y verificado", |ui| {
+                egui::Grid::new("report_reset")
+                    .num_columns(2)
+                    .spacing([18.0, 5.0])
+                    .show(ui, |ui| {
+                        field_row(ui, "Modelo", &outcome.model);
+                        ui.end_row();
+                        field_row(ui, "Puerto", &outcome.port);
+                        ui.end_row();
+                        path_row(ui, "Copia previa", &outcome.backup_path);
+                        ui.end_row();
+                        field_row(ui, "CRC-32", &format!("{:#010x}", outcome.backup_checksum));
+                        ui.end_row();
+                        field_row(ui, "Bytes escritos", &outcome.written.len().to_string());
+                        ui.end_row();
+                    });
+                ui.add_space(6.0);
+                egui::CollapsingHeader::new(
+                    RichText::new(format!(
+                        "Verificación posterior ({})",
+                        outcome.final_values.len()
+                    ))
+                    .size(12.5)
+                    .color(ACCENT),
+                )
+                .id_salt("report_reset_final_values")
+                .show(ui, |ui| {
+                    for (address, value) in &outcome.final_values {
+                        ui.label(
+                            RichText::new(format!("{address:#06x} = {value:#04x}"))
+                                .monospace()
+                                .size(12.0)
+                                .color(TEXT),
+                        );
+                    }
+                });
+                ui.add_space(4.0);
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(
+                            "Recuerda: el reseteo solo pone el contador a cero; no vacía ni sustituye las almohadillas de tinta residual.",
+                        )
+                        .size(12.0)
+                        .color(MUTED),
+                    )
+                    .wrap(),
+                );
+            });
+        }
+        Report::Error(error) => {
+            Frame::new()
+                .fill(ERROR_BG)
+                .stroke(Stroke::new(1.0_f32, ERROR_BORDER))
+                .corner_radius(10)
+                .inner_margin(egui::Margin::same(14))
+                .show(ui, |ui| {
+                    ui.set_min_width(ui.available_width());
+                    ui.label(
+                        RichText::new("La operación no se completó")
+                            .size(15.0)
+                            .strong()
+                            .color(ERROR),
+                    );
+                    ui.add_space(4.0);
+                    ui.add(
+                        egui::Label::new(RichText::new(error).size(13.0).color(ERROR))
+                            .wrap()
+                            .selectable(true),
+                    );
+                });
+        }
+    }
+}
+
+fn phase_two_help(ui: &mut egui::Ui) {
     Frame::new()
         .fill(Color32::from_rgb(237, 243, 250))
         .stroke(Stroke::new(1.0_f32, Color32::from_rgb(207, 223, 240)))
@@ -606,7 +1318,7 @@ fn coming_soon(ui: &mut egui::Ui) {
         .show(ui, |ui| {
             ui.set_min_width(ui.available_width());
             ui.label(
-                RichText::new("Próximamente (Fase 2)")
+                RichText::new("Respaldo y reseteo (Fase 2)")
                     .size(13.0)
                     .strong()
                     .color(ACCENT),
@@ -615,9 +1327,20 @@ fn coming_soon(ui: &mut egui::Ui) {
             ui.add(
                 egui::Label::new(
                     RichText::new(
-                        "El estado mostrado es el estado básico estándar del puerto USB: no incluye niveles de tinta, contador de tinta residual ni errores detallados de Epson. Esos datos, la copia de seguridad de la EEPROM y el mantenimiento del contador llegarán en fases futuras. Toda escritura futura exigirá copia de seguridad previa, confirmación explícita y verificación posterior.",
+                        "«Crear copia de seguridad» lee la EEPROM completa dos veces, comprueba que ambas lecturas coinciden y guarda un archivo nuevo que se relee y verifica con CRC-32. No escribe en la impresora. «Resetear contador...» crea primero esa copia, muestra el modelo, el puerto, los cambios y los riesgos, y solo escribe tras confirmar escribiendo RESETEAR; después verifica todas las direcciones y revierte los cambios si algo falla.",
                     )
                     .size(12.5)
+                    .color(MUTED),
+                )
+                .wrap(),
+            );
+            ui.add_space(6.0);
+            ui.add(
+                egui::Label::new(
+                    RichText::new(
+                        "Datos de la EPSON L3210 Series tomados de reinkpy-fix (AGPL-3.0-or-later) con permiso; véase NOTICE. El reseteo solo pone el contador a cero: no vacía ni sustituye las almohadillas de tinta residual. El mantenimiento físico debe realizarlo personal cualificado. Uso bajo tu propio riesgo; Oxidink no está afiliado a Seiko Epson Corporation.",
+                    )
+                    .size(12.0)
                     .color(MUTED),
                 )
                 .wrap(),
@@ -727,5 +1450,159 @@ mod tests {
         assert_eq!(icon.rgba.len(), 64 * 64 * 4);
         assert!(icon.rgba.chunks_exact(4).any(|pixel| pixel[3] == 255));
         assert!(icon.rgba.chunks_exact(4).any(|pixel| pixel[3] == 0));
+    }
+
+    const L3210_ID: &str =
+        "MFG:EPSON;CMD:ESCPL2,BDC;MDL:EPSON L3210 Series;CLS:PRINTER;DES:EPSON L3210 Series;";
+    const L3210_PORT: &str = "usb:001:004";
+    const EEPROM_SIZE: usize = 0x800;
+
+    fn l3210_info(port: &str) -> UsbDeviceInfo {
+        let mut info = UsbDeviceInfo::new(port, 0x04b8, 0x1188);
+        info.manufacturer = Some("SEIKO EPSON CORP.".to_owned());
+        info.product = Some("USB Printer".to_owned());
+        info
+    }
+
+    fn l3210_memory() -> Vec<u8> {
+        let mut memory = vec![0u8; EEPROM_SIZE];
+        memory[0x001c] = 0x12;
+        memory[0x0030] = 0x8d;
+        memory[0x0031] = 0x05;
+        memory[0x0034] = 0xef;
+        memory[0x0035] = 0x07;
+        memory[0x0036] = 0x5e;
+        memory[0x0037] = 0x5e;
+        memory[0x00fc] = 0xd2;
+        memory[0x00ff] = 0x5e;
+        memory[0x0100] = 0xa5;
+        memory
+    }
+
+    fn l3210_transport(memory: Vec<u8>) -> MockTransport {
+        MockTransport::new().with_eeprom(
+            l3210_info(L3210_PORT),
+            L3210_ID,
+            0x364a,
+            b"Nbsjcbzb",
+            memory,
+        )
+    }
+
+    fn pending_l3210_changes() -> Vec<(u16, u8)> {
+        vec![
+            (0x001c, 0x00),
+            (0x0034, 0x00),
+            (0x0035, 0x00),
+            (0x0030, 0x00),
+            (0x0031, 0x00),
+            (0x00fc, 0x00),
+        ]
+    }
+
+    #[test]
+    fn confirmation_phrase_is_exact_and_not_autofilled() {
+        assert!(confirmation_phrase_is_valid("RESETEAR"));
+        assert!(confirmation_phrase_is_valid("  RESETEAR  "));
+        assert!(!confirmation_phrase_is_valid(""));
+        assert!(!confirmation_phrase_is_valid("si"));
+        assert!(!confirmation_phrase_is_valid("resetear"));
+        assert!(!confirmation_phrase_is_valid("RESETEAR!"));
+        assert!(!confirmation_phrase_is_valid("RESET"));
+    }
+
+    #[test]
+    fn backup_with_saves_verified_copy_without_writing_to_eeprom() {
+        let dir = tempfile::tempdir().expect("carpeta temporal");
+        let memory = l3210_memory();
+        let transport = l3210_transport(memory.clone());
+        let backend = EpsonBackend::with_backup_dir(transport.clone(), dir.path());
+        let printers = backend.detect().expect("detect");
+        let printer = &printers[0];
+
+        let backup = backup_with(&backend, printer).expect("respaldo");
+
+        assert_eq!(backup.model, "EPSON L3210 Series");
+        assert_eq!(backup.port, L3210_PORT);
+        assert_eq!(backup.bytes, memory);
+        assert_eq!(std::fs::read(&backup.path).expect("archivo"), memory);
+        assert_eq!(transport.eeprom_read_count(L3210_PORT), EEPROM_SIZE * 2);
+        assert!(transport.eeprom_write_log(L3210_PORT).is_empty());
+    }
+
+    #[test]
+    fn prepare_reset_with_returns_plan_without_writing() {
+        let dir = tempfile::tempdir().expect("carpeta temporal");
+        let transport = l3210_transport(l3210_memory());
+        let backend = EpsonBackend::with_backup_dir(transport.clone(), dir.path());
+        let printers = backend.detect().expect("detect");
+        let printer = &printers[0];
+
+        let (backup, plan) = prepare_reset_with(&backend, printer).expect("plan");
+
+        assert_eq!(plan.model, "EPSON L3210 Series");
+        assert_eq!(plan.port, L3210_PORT);
+        assert_eq!(plan.backup_path, backup.path);
+        assert_eq!(plan.backup_checksum, backup.checksum);
+        let pending: Vec<(u16, u8)> = plan
+            .pending()
+            .map(|entry| (entry.address, entry.target))
+            .collect();
+        assert_eq!(pending, pending_l3210_changes());
+        assert!(transport.eeprom_write_log(L3210_PORT).is_empty());
+    }
+
+    #[test]
+    fn execute_reset_with_rejects_invalid_confirmation_without_writing() {
+        let dir = tempfile::tempdir().expect("carpeta temporal");
+        let transport = l3210_transport(l3210_memory());
+        let backend = EpsonBackend::with_backup_dir(transport.clone(), dir.path());
+        let printers = backend.detect().expect("detect");
+        let printer = &printers[0];
+        let (backup, plan) = prepare_reset_with(&backend, printer).expect("plan");
+
+        for input in ["", "si", "resetear", "RESETEAR!"] {
+            let error = execute_reset_with(&backend, printer, &backup, &plan, input)
+                .expect_err("confirmación inválida");
+            assert!(error.contains("RESETEAR"));
+        }
+        assert!(transport.eeprom_write_log(L3210_PORT).is_empty());
+        assert_eq!(transport.eeprom_bytes(L3210_PORT), Some(l3210_memory()));
+    }
+
+    #[test]
+    fn execute_reset_with_valid_confirmation_writes_and_verifies() {
+        let dir = tempfile::tempdir().expect("carpeta temporal");
+        let transport = l3210_transport(l3210_memory());
+        let backend = EpsonBackend::with_backup_dir(transport.clone(), dir.path());
+        let printers = backend.detect().expect("detect");
+        let printer = &printers[0];
+        let (backup, plan) = prepare_reset_with(&backend, printer).expect("plan");
+
+        let outcome =
+            execute_reset_with(&backend, printer, &backup, &plan, "RESETEAR\n").expect("reseteo");
+
+        assert_eq!(outcome.written, pending_l3210_changes());
+        assert_eq!(
+            transport.eeprom_write_log(L3210_PORT),
+            pending_l3210_changes()
+        );
+        let memory = transport.eeprom_bytes(L3210_PORT).expect("memoria");
+        for entry in &plan.entries {
+            assert_eq!(memory[usize::from(entry.address)], entry.target);
+        }
+        assert_eq!(memory[0x0100], 0xa5);
+    }
+
+    #[test]
+    fn backup_with_reports_unverified_model() {
+        let dir = tempfile::tempdir().expect("carpeta temporal");
+        let transport = MockTransport::new().with_ieee1284(epson_info("usb:001:004"), L220_ID);
+        let backend = EpsonBackend::with_backup_dir(transport, dir.path());
+        let printers = backend.detect().expect("detect");
+
+        let error = backup_with(&backend, &printers[0]).expect_err("sin EEPROM verificada");
+
+        assert!(error.contains("no tiene datos verificados"));
     }
 }

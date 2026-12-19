@@ -2305,6 +2305,7 @@ dependencies = [
  "oxidink-backend-epson",
  "oxidink-core",
  "oxidink-transport",
+ "tempfile",
 ]
 
 [[package]]
