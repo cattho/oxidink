@@ -5,7 +5,9 @@ Español | [English](README.en.md)
 Oxidink es una alternativa libre a Epson Adjustment Program escrita en Rust, con
 una arquitectura pensada para soportar varios fabricantes (de momento solo
 Epson). Su objetivo es ofrecer utilidades transparentes y auditables para el
-mantenimiento de impresoras, empezando por la detección.
+mantenimiento de impresoras, empezando por la detección. La aplicación de
+escritorio está pensada principalmente para Windows; Linux y macOS también son
+compatibles gracias a que el transporte USB es multiplataforma.
 
 > **Estado: Fase 1 (solo lectura).** Hay una aplicación gráfica
 > (`oxidink-gui`) para usar con doble clic, sin comandos, y un comando de
@@ -28,6 +30,21 @@ mantenimiento de impresoras, empezando por la detección.
   Corporation y se usa únicamente para describir compatibilidad.
 - Lee [`docs/SAFETY.md`](docs/SAFETY.md) antes de usar cualquier fase futura que
   escriba en la impresora.
+
+## Inicio rápido en Windows
+
+La aplicación principal es la ventana `oxidink-gui`, pensada para usar con doble
+clic, sin comandos:
+
+1. Si ya tienes el ejecutable, ábrelo con doble clic. Si compilas desde el
+   código, ejecuta una vez `cargo build --release -p oxidink-gui` y abre
+   `target\release\oxidink-gui.exe`.
+2. Enciende y conecta la impresora Epson por USB.
+3. Pulsa **Volver a buscar** si la conectaste después de abrir la aplicación.
+
+El ejecutable es portable y no necesita Rust instalado en el equipo donde se
+use. En Windows no hay que configurar reglas udev ni permisos de Linux: las
+secciones de Linux y macOS son para quien use esos sistemas o para el CI.
 
 ## Qué hace `oxidink detect`
 
@@ -161,6 +178,22 @@ no hay impresoras Epson, `detect` imprime un mensaje y `detect --json` devuelve
 
 ## Permisos USB por sistema operativo
 
+### Windows
+
+`nusb` usa **WinUSB**. Para ejecutar `detect` o `oxidink-gui` no hace falta
+instalar nada: si la impresora está conectada, aparece listada con su VID/PID y,
+si Windows no deja abrir la interfaz, se muestra el motivo en la línea `Error`
+(en `oxidink-gui`, dentro de la tarjeta de la impresora).
+
+Si necesitas leer la cadena IEEE 1284 y el error indica falta de acceso o de
+WinUSB, puedes instalar el driver WinUSB con [Zadig](https://zadig.akeo.ie/)
+para la interfaz de la impresora. **Advertencia:** sustituir el driver de
+impresión por WinUSB puede hacer que la impresora deje de imprimir por USB con
+Windows y con el software de Epson; para volver atrás, desinstala el
+dispositivo en el Administrador de dispositivos y reinstala el driver de Epson.
+Cierra Epson Status Monitor y cualquier aplicación que esté usando la impresora
+antes de ejecutar `oxidink`.
+
 ### Linux
 
 Las reglas udev incluidas en
@@ -180,22 +213,6 @@ con systemd-logind. Si tu distribución usa otro grupo, ajusta la regla.
 
 `detect` y `oxidink-gui` reclaman temporalmente la interfaz de impresora: si hay
 un trabajo de impresión en curso, espera a que termine o pausa la cola.
-
-### Windows
-
-`nusb` usa **WinUSB**. Para ejecutar `detect` o `oxidink-gui` no hace falta
-instalar nada: si la impresora está conectada, aparece listada con su VID/PID y,
-si Windows no deja abrir la interfaz, se muestra el motivo en la línea `Error`
-(en `oxidink-gui`, dentro de la tarjeta de la impresora).
-
-Si necesitas leer la cadena IEEE 1284 y el error indica falta de acceso o de
-WinUSB, puedes instalar el driver WinUSB con [Zadig](https://zadig.akeo.ie/)
-para la interfaz de la impresora. **Advertencia:** sustituir el driver de
-impresión por WinUSB puede hacer que la impresora deje de imprimir por USB con
-Windows y con el software de Epson; para volver atrás, desinstala el
-dispositivo en el Administrador de dispositivos y reinstala el driver de Epson.
-Cierra Epson Status Monitor y cualquier aplicación que esté usando la impresora
-antes de ejecutar `oxidink`.
 
 ### macOS
 
