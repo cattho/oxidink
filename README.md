@@ -53,14 +53,18 @@ secciones de Linux y macOS son para quien use esos sistemas o para el CI.
 1. Enumera los dispositivos USB conectados mediante
    [`nusb`](https://github.com/kevinmehall/nusb).
 2. Filtra los que tienen Vendor ID `0x04b8` (Seiko Epson).
-3. Lee la cadena IEEE 1284 con la petición estándar USB Printer Class
-   `GET_DEVICE_ID` (transferencia de control **IN**, `bRequest = 0x00`).
+3. Lee la cadena IEEE 1284. En Windows usa primero el IOCTL de solo lectura
+   `IOCTL_USBPRINT_GET_1284_ID` del driver `usbprint` instalado, sin reclamar la
+   interfaz; como respaldo (y en Linux/macOS) usa `nusb` con la petición
+   estándar USB Printer Class `GET_DEVICE_ID` (transferencia de control **IN**,
+   `bRequest = 0x00`).
 4. Extrae `MFG` (fabricante) y `MDL` (modelo) de la cadena, con respaldo en los
    descriptores USB si faltan.
 5. Muestra fabricante, modelo y puerto.
 
 No se usa D4/EJL ni SNMP en esta fase. Si un dispositivo Epson no se puede abrir
-o leer, se muestra con su `error` y el resto se sigue procesando. En Linux,
+o leer, se muestra con su `error` y el resto se sigue procesando. En Windows, la
+vía `usbprint` no reclama la interfaz ni toca el driver de impresión. En Linux,
 `nusb` reclama temporalmente la interfaz de impresora y vuelve a enlazar el
 driver del kernel (`usblp`) al terminar.
 
@@ -180,19 +184,21 @@ no hay impresoras Epson, `detect` imprime un mensaje y `detect --json` devuelve
 
 ### Windows
 
-`nusb` usa **WinUSB**. Para ejecutar `detect` o `oxidink-gui` no hace falta
-instalar nada: si la impresora está conectada, aparece listada con su VID/PID y,
-si Windows no deja abrir la interfaz, se muestra el motivo en la línea `Error`
-(en `oxidink-gui`, dentro de la tarjeta de la impresora).
+En Windows, Oxidink lee la identificación IEEE 1284 a través del driver
+`usbprint` que Windows instala con la impresora, usando el IOCTL de solo lectura
+`IOCTL_USBPRINT_GET_1284_ID`. No hace falta instalar nada, no se sustituye el
+driver de Epson y la impresión normal no se ve afectada. La impresora debe estar
+instalada en Windows (con su puerto USB Monitor); si no lo está o la lectura
+nativa falla, Oxidink intenta la vía USB genérica con `nusb`/WinUSB.
 
-Si necesitas leer la cadena IEEE 1284 y el error indica falta de acceso o de
-WinUSB, puedes instalar el driver WinUSB con [Zadig](https://zadig.akeo.ie/)
-para la interfaz de la impresora. **Advertencia:** sustituir el driver de
-impresión por WinUSB puede hacer que la impresora deje de imprimir por USB con
-Windows y con el software de Epson; para volver atrás, desinstala el
-dispositivo en el Administrador de dispositivos y reinstala el driver de Epson.
-Cierra Epson Status Monitor y cualquier aplicación que esté usando la impresora
-antes de ejecutar `oxidink`.
+Solo si ambas vías fallan y el error indica falta de acceso o de WinUSB, puedes
+instalar el driver WinUSB con [Zadig](https://zadig.akeo.ie/) para la interfaz
+de la impresora. **Advertencia:** sustituir el driver de impresión por WinUSB
+puede hacer que la impresora deje de imprimir por USB con Windows y con el
+software de Epson; para volver atrás, desinstala el dispositivo en el
+Administrador de dispositivos y reinstala el driver de Epson. Cierra Epson
+Status Monitor y cualquier aplicación que esté usando la impresora antes de
+ejecutar `oxidink`.
 
 ### Linux
 
@@ -238,7 +244,8 @@ Linux, Windows y macOS.
 | Crate | Descripción |
 | --- | --- |
 | `crates/core` | Tipos comunes, errores, trait `PrinterBackend` y parser IEEE 1284. |
-| `crates/transport` | Trait `Transport`, `UsbTransport` (nusb, solo lectura) y `MockTransport`. |
+| `crates/transport` | Trait `Transport`, `UsbTransport` (solo lectura) y `MockTransport`. |
+| `crates/usbprint` | Lectura nativa de la identificación IEEE 1284 en Windows (IOCTL de solo lectura de `usbprint`). |
 | `crates/backend-epson` | Backend Epson: `detect` sobre el transporte; el resto de operaciones devuelve `Unsupported`. |
 | `crates/models` | Base de datos TOML de modelos con serde; L220 y L5590 pendientes de verificación. |
 | `crates/cli` | Binario `oxidink` con `detect [--json]`. |

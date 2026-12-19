@@ -52,16 +52,20 @@ up: the Linux and macOS sections are for users of those systems or for CI.
 1. Enumerates connected USB devices through
    [`nusb`](https://github.com/kevinmehall/nusb).
 2. Filters those with Vendor ID `0x04b8` (Seiko Epson).
-3. Reads the IEEE 1284 device ID string using the standard USB Printer Class
-   `GET_DEVICE_ID` request (control **IN** transfer, `bRequest = 0x00`).
+3. Reads the IEEE 1284 device ID string. On Windows it first uses the read-only
+   `IOCTL_USBPRINT_GET_1284_ID` IOCTL of the installed `usbprint` driver,
+   without claiming the interface; as a fallback (and on Linux/macOS) it uses
+   `nusb` with the standard USB Printer Class `GET_DEVICE_ID` request (control
+   **IN** transfer, `bRequest = 0x00`).
 4. Extracts `MFG` (manufacturer) and `MDL` (model) from the string, falling back
    to the USB descriptors when they are missing.
 5. Prints manufacturer, model, and port.
 
 D4/EJL and SNMP are not used in this phase. If an Epson device cannot be opened
 or read, it is still listed with its `error` and the remaining devices are
-processed. On Linux, `nusb` temporarily claims the printer interface and
-re-attaches the kernel driver (`usblp`) when done.
+processed. On Windows, the `usbprint` route neither claims the interface nor
+touches the printing driver. On Linux, `nusb` temporarily claims the printer
+interface and re-attaches the kernel driver (`usblp`) when done.
 
 ## Desktop application (no commands)
 
@@ -178,18 +182,20 @@ returns `[]`.
 
 ### Windows
 
-`nusb` uses **WinUSB**. Nothing needs to be installed just to run `detect` or
-`oxidink-gui`: if the printer is connected, it is listed with its VID/PID and,
-if Windows does not allow the interface to be opened, the reason is shown on
-the `Error` line (inside the printer card in `oxidink-gui`).
+On Windows, Oxidink reads the IEEE 1284 identification through the `usbprint`
+driver that Windows installs with the printer, using the read-only
+`IOCTL_USBPRINT_GET_1284_ID` IOCTL. Nothing needs to be installed, the Epson
+driver is not replaced, and normal printing is not affected. The printer must be
+installed in Windows (with its USB Monitor port); if it is not, or the native
+read fails, Oxidink tries the generic USB route with `nusb`/WinUSB.
 
-If you need to read the IEEE 1284 string and the error reports missing access
-or WinUSB, you can install the WinUSB driver with [Zadig](https://zadig.akeo.ie/)
-for the printer interface. **Warning:** replacing the printing driver with
-WinUSB may stop the printer from printing over USB with Windows and Epson
-software; to revert, uninstall the device in Device Manager and reinstall the
-Epson driver. Close Epson Status Monitor and any application using the printer
-before running `oxidink`.
+Only if both routes fail and the error reports missing access or WinUSB, you can
+install the WinUSB driver with [Zadig](https://zadig.akeo.ie/) for the printer
+interface. **Warning:** replacing the printing driver with WinUSB may stop the
+printer from printing over USB with Windows and Epson software; to revert,
+uninstall the device in Device Manager and reinstall the Epson driver. Close
+Epson Status Monitor and any application using the printer before running
+`oxidink`.
 
 ### Linux
 
@@ -234,7 +240,8 @@ Linux, Windows, and macOS.
 | Crate | Description |
 | --- | --- |
 | `crates/core` | Shared types, errors, `PrinterBackend` trait, and IEEE 1284 parser. |
-| `crates/transport` | `Transport` trait, `UsbTransport` (nusb, read-only), and `MockTransport`. |
+| `crates/transport` | `Transport` trait, `UsbTransport` (read-only), and `MockTransport`. |
+| `crates/usbprint` | Native IEEE 1284 identification read on Windows (read-only `usbprint` IOCTL). |
 | `crates/backend-epson` | Epson backend: `detect` over the transport; all other operations return `Unsupported`. |
 | `crates/models` | TOML model database with serde; L220 and L5590 pending hardware verification. |
 | `crates/cli` | `oxidink` binary with `detect [--json]`. |

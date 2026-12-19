@@ -8,8 +8,12 @@ que deberá cumplir cualquier fase futura que escriba en una impresora.
 La Fase 1 (la aplicación gráfica `oxidink-gui` y el comando
 `oxidink detect [--json]`) no modifica la impresora:
 
-- Solo enumera dispositivos USB y envía la petición estándar USB Printer Class
-  `GET_DEVICE_ID` (transferencia de control IN, `bRequest = 0x00`).
+- Solo enumera dispositivos USB y lee la identificación IEEE 1284: en Windows,
+  preferentemente mediante el IOCTL de solo lectura
+  `IOCTL_USBPRINT_GET_1284_ID` del driver `usbprint` instalado (no reclama la
+  interfaz ni sustituye el driver de impresión); como respaldo, y en Linux y
+  macOS, mediante la petición estándar USB Printer Class `GET_DEVICE_ID`
+  (transferencia de control IN, `bRequest = 0x00`).
 - No envía comandos D4/EJL, no imprime, no escribe en la EEPROM y no resetea
   contadores.
 - `PrinterBackend::read_status`, `backup_eeprom` y `reset_waste_counter` tienen
