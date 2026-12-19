@@ -4,7 +4,8 @@
 // de Daniel Gerber y colaboradores, y modificada para Oxidink.
 // Véase LICENSE y NOTICE.
 
-//! Transporte USB real basado en `nusb`, estrictamente de solo lectura.
+//! Transporte USB real basado en `nusb` y, en Windows, en el driver
+//! `usbprint` (incluida la sesión D4 para la EEPROM).
 
 use std::time::Duration;
 
@@ -56,8 +57,11 @@ const ACCESS_HINT: &str = "comprueba los permisos USB y que la impresora no est�
 /// IEEE 1284 o el estado básico del puerto, reclama temporalmente la interfaz
 /// de clase impresora y envía las peticiones estándar `GET_DEVICE_ID` o
 /// `GET_PORT_STATUS` (control IN). En Windows usa primero los IOCTL de solo
-/// lectura del driver `usbprint`. No realiza ninguna transferencia de salida ni
-/// escribe en la impresora.
+/// lectura del driver `usbprint`.
+///
+/// La EEPROM se lee y escribe mediante IEEE 1284.4 (D4) sobre la interfaz
+/// `usbprint` en Windows. La lectura no modifica la impresora; la escritura
+/// solo debe usarse según `docs/SAFETY.md`.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct UsbTransport;
 
@@ -135,6 +139,119 @@ impl Transport for UsbTransport {
 
         read_port_status_via_nusb(info, port)
     }
+
+    fn read_eeprom(&self, device: &UsbDevice, rkey: u16, addresses: &[u16]) -> Result<Vec<u8>> {
+        let DeviceHandle::Usb(info) = &device.handle else {
+            return Err(CoreError::Transport(
+                "el dispositivo no pertenece a UsbTransport".to_owned(),
+            ));
+        };
+        read_eeprom_via_usbprint(device, info, rkey, addresses)
+    }
+
+    fn write_eeprom(
+        &self,
+        device: &UsbDevice,
+        rkey: u16,
+        wkey: &[u8],
+        writes: &[(u16, u8)],
+    ) -> Result<()> {
+        let DeviceHandle::Usb(info) = &device.handle else {
+            return Err(CoreError::Transport(
+                "el dispositivo no pertenece a UsbTransport".to_owned(),
+            ));
+        };
+        write_eeprom_via_usbprint(device, info, rkey, wkey, writes)
+    }
+}
+
+/// Enlace de bytes sobre la interfaz `usbprint` para la sesión D4.
+#[cfg(target_os = "windows")]
+struct UsbprintLink {
+    printer: oxidink_usbprint::RawPrinter,
+}
+
+#[cfg(target_os = "windows")]
+impl crate::d4::ByteLink for UsbprintLink {
+    fn write_all(&mut self, data: &[u8], timeout: Duration) -> Result<()> {
+        self.printer.write_all(data, timeout).map_err(|error| {
+            CoreError::Transport(format!(
+                "fallo al escribir en la impresora (usbprint): {error}"
+            ))
+        })
+    }
+
+    fn read_chunk(&mut self, timeout: Duration) -> Result<Vec<u8>> {
+        match self.printer.read(4096, timeout) {
+            Ok(Some(bytes)) if !bytes.is_empty() => Ok(bytes),
+            Ok(_) => Err(CoreError::Transport(
+                "tiempo de espera agotado leyendo de la impresora (usbprint)".to_owned(),
+            )),
+            Err(error) => Err(CoreError::Transport(format!(
+                "fallo al leer de la impresora (usbprint): {error}"
+            ))),
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn open_usbprint_link(device: &UsbDevice, info: &DeviceInfo, action: &str) -> Result<UsbprintLink> {
+    oxidink_usbprint::RawPrinter::open(info.vendor_id(), info.product_id())
+        .map(|printer| UsbprintLink { printer })
+        .map_err(|error| {
+            CoreError::Transport(format!(
+                "no se pudo abrir la sesión usbprint de {} para {action}: {error}",
+                device.info.port
+            ))
+        })
+}
+
+#[cfg(target_os = "windows")]
+fn read_eeprom_via_usbprint(
+    device: &UsbDevice,
+    info: &DeviceInfo,
+    rkey: u16,
+    addresses: &[u16],
+) -> Result<Vec<u8>> {
+    let link = open_usbprint_link(device, info, "leer la EEPROM")?;
+    crate::d4::read_eeprom(link, rkey, addresses)
+}
+
+#[cfg(not(target_os = "windows"))]
+fn read_eeprom_via_usbprint(
+    _device: &UsbDevice,
+    _info: &DeviceInfo,
+    _rkey: u16,
+    _addresses: &[u16],
+) -> Result<Vec<u8>> {
+    Err(CoreError::Transport(
+        "la lectura D4 de la EEPROM todavía solo está implementada en Windows".to_owned(),
+    ))
+}
+
+#[cfg(target_os = "windows")]
+fn write_eeprom_via_usbprint(
+    device: &UsbDevice,
+    info: &DeviceInfo,
+    rkey: u16,
+    wkey: &[u8],
+    writes: &[(u16, u8)],
+) -> Result<()> {
+    let link = open_usbprint_link(device, info, "escribir en la EEPROM")?;
+    crate::d4::write_eeprom(link, rkey, wkey, writes)
+}
+
+#[cfg(not(target_os = "windows"))]
+fn write_eeprom_via_usbprint(
+    _device: &UsbDevice,
+    _info: &DeviceInfo,
+    _rkey: u16,
+    _wkey: &[u8],
+    _writes: &[(u16, u8)],
+) -> Result<()> {
+    Err(CoreError::Transport(
+        "la escritura D4 de la EEPROM todavía solo está implementada en Windows".to_owned(),
+    ))
 }
 
 /// Número de la interfaz de clase impresora del dispositivo.

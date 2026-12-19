@@ -7,18 +7,20 @@
 //! Transportes de bajo nivel para Oxidink.
 //!
 //! Este crate define la abstracción [`Transport`] que usan los backends para
-//! descubrir dispositivos USB, leer su cadena IEEE 1284 y consultar el estado
-//! básico del puerto. Incluye:
+//! descubrir dispositivos USB, leer su cadena IEEE 1284, consultar el estado
+//! básico del puerto y acceder a la EEPROM mediante IEEE 1284.4 (D4). Incluye:
 //!
-//! - [`UsbTransport`]: implementación real sobre [`nusb`], solo lectura.
-//! - [`MockTransport`]: implementación simulada para pruebas sin impresora.
+//! - [`UsbTransport`]: implementación real sobre [`nusb`] y, en Windows, el
+//!   driver `usbprint` (incluida una sesión D4 de lectura/escritura de EEPROM).
+//! - [`MockTransport`]: implementación simulada para pruebas sin impresora,
+//!   con EEPROM opcional en memoria.
 //!
-//! La Fase 1 no expone ninguna operación de escritura hacia la impresora: las
-//! únicas transferencias que se realizan son las peticiones estándar USB
-//! Printer Class `GET_DEVICE_ID` y `GET_PORT_STATUS` (transferencias de control
-//! IN). En Windows se usan primero los IOCTL de solo lectura equivalentes del
-//! driver `usbprint`.
+//! Las operaciones de detección y estado son de solo lectura. La lectura de la
+//! EEPROM solo envía las órdenes D4 de lectura; la escritura D4 solo la usa el
+//! backend tras una copia de seguridad verificada y una confirmación explícita
+//! del usuario (véase `docs/SAFETY.md`).
 
+mod d4;
 mod mock;
 mod usb;
 
@@ -88,13 +90,17 @@ pub(crate) enum DeviceHandle {
     Mock {
         response: std::result::Result<String, String>,
         status: std::result::Result<u8, String>,
+        eeprom: Option<std::sync::Arc<std::sync::Mutex<mock::MockEeprom>>>,
     },
 }
 
-/// Transporte de bajo nivel, solo lectura.
+/// Transporte de bajo nivel.
 ///
 /// Los backends dependen de este trait en lugar de [`UsbTransport`] para poder
-/// probarse con [`MockTransport`].
+/// probarse con [`MockTransport`]. Las operaciones de detección, estado y
+/// lectura de EEPROM no escriben en la impresora; [`Transport::write_eeprom`]
+/// solo debe invocarse tras una copia de seguridad verificada y confirmación
+/// explícita (véase `docs/SAFETY.md`).
 pub trait Transport {
     /// Enumera los dispositivos USB conectados sin abrirlos.
     ///
@@ -115,4 +121,39 @@ pub trait Transport {
     /// `IOCTL_USBPRINT_GET_LPT_STATUS` del driver `usbprint`. No escribe en la
     /// impresora ni accede a la EEPROM.
     fn read_port_status(&self, device: &UsbDevice) -> oxidink_core::Result<u8>;
+
+    /// Lee los bytes de las direcciones de EEPROM indicadas.
+    ///
+    /// Devuelve un byte por dirección, en el mismo orden. La implementación
+    /// real abre una sesión IEEE 1284.4 (D4) y envía una orden de lectura de
+    /// EEPROM por dirección; no escribe en la impresora.
+    ///
+    /// # Errors
+    ///
+    /// Devuelve error si el dispositivo no es real, si falla la comunicación
+    /// D4 o si la impresora rechaza una lectura.
+    fn read_eeprom(
+        &self,
+        device: &UsbDevice,
+        rkey: u16,
+        addresses: &[u16],
+    ) -> oxidink_core::Result<Vec<u8>>;
+
+    /// Escribe pares `(dirección, valor)` en la EEPROM.
+    ///
+    /// La implementación real envía cada escritura D4 y exige la confirmación
+    /// `:OK;` del dispositivo. No verifica releyendo ni restaura valores
+    /// previos: el backend debe hacerlo según `docs/SAFETY.md`.
+    ///
+    /// # Errors
+    ///
+    /// Devuelve error si el dispositivo no es real, si falla la comunicación
+    /// D4 o si la impresora no confirma alguna escritura.
+    fn write_eeprom(
+        &self,
+        device: &UsbDevice,
+        rkey: u16,
+        wkey: &[u8],
+        writes: &[(u16, u8)],
+    ) -> oxidink_core::Result<()>;
 }
