@@ -180,7 +180,7 @@ impl<T: Transport> EpsonBackend<T> {
             .as_deref()
             .map(str::trim)
             .filter(|name| !name.is_empty())
-            && reported != model.name
+            && !model_names_match(reported, &model.name)
         {
             return Err(CoreError::Model(format!(
                 "la impresora del puerto {} se identifica como «{reported}», pero su ID USB {:04x}:{:04x} corresponde a «{}»",
@@ -493,6 +493,29 @@ impl<T: Transport> PrinterBackend for EpsonBackend<T> {
     }
 }
 
+/// Normaliza un nombre de modelo para compararlo: ignora el prefijo de marca
+/// «EPSON», las mayúsculas y los espacios sobrantes.
+fn normalize_model_name(name: &str) -> String {
+    let mut words = name.split_whitespace();
+    let first = words.next().unwrap_or_default();
+    let rest: Vec<&str> = if first.eq_ignore_ascii_case("epson") {
+        words.collect()
+    } else {
+        std::iter::once(first).chain(words).collect()
+    };
+    rest.join(" ").to_lowercase()
+}
+
+/// Compara el nombre declarado por la impresora con el de la base de modelos.
+///
+/// La L3210 real declara `MDL:L3210 Series`, mientras que la base de modelos usa
+/// `EPSON L3210 Series`; ambos deben aceptarse. La comprobación por VID/PID ya
+/// identifica el modelo, y este nombre solo actúa como salvaguarda adicional.
+fn model_names_match(reported: &str, expected: &str) -> bool {
+    let reported = normalize_model_name(reported);
+    !reported.is_empty() && reported == normalize_model_name(expected)
+}
+
 /// Valida que la copia de seguridad corresponde al modelo y puerto indicados,
 /// cubre la EEPROM completa, su CRC-32 es correcto y el archivo en disco sigue
 /// siendo idéntico.
@@ -733,6 +756,10 @@ mod tests {
         "MFG:EPSON;CMD:ESCPL2,BDC;MDL:EPSON L220 Series;CLS:PRINTER;DES:EPSON L220 Series;";
     const L3210_ID: &str =
         "MFG:EPSON;CMD:ESCPL2,BDC;MDL:EPSON L3210 Series;CLS:PRINTER;DES:EPSON L3210 Series;";
+    const L3210_ID_WITHOUT_BRAND: &str =
+        "MFG:EPSON;CMD:ESCPL2,BDC;MDL:L3210 Series;CLS:PRINTER;DES:L3210 Series;";
+    const L3210_ID_WRONG_MODEL: &str =
+        "MFG:EPSON;CMD:ESCPL2,BDC;MDL:EPSON L3250 Series;CLS:PRINTER;DES:EPSON L3250 Series;";
     const L3210_PORT: &str = "usb:001:004";
     const L3210_RKEY: u16 = 0x364a;
     const L3210_WKEY: &[u8] = b"Nbsjcbzb";
@@ -1030,6 +1057,64 @@ mod tests {
         assert!(
             matches!(error, CoreError::Transport(message) if message.contains("no es una impresora Epson"))
         );
+    }
+
+    #[test]
+    fn model_names_ignore_brand_prefix_case_and_extra_spaces() {
+        assert!(model_names_match("L3210 Series", "EPSON L3210 Series"));
+        assert!(model_names_match("EPSON L3210 Series", "L3210 Series"));
+        assert!(model_names_match(
+            "  epson   l3210   series ",
+            "EPSON L3210 Series"
+        ));
+        assert!(!model_names_match(
+            "EPSON L3250 Series",
+            "EPSON L3210 Series"
+        ));
+        assert!(!model_names_match("L3210", "EPSON L3210 Series"));
+        assert!(!model_names_match("", "EPSON L3210 Series"));
+    }
+
+    #[test]
+    fn backup_accepts_model_name_reported_without_epson_prefix() {
+        let dir = tempfile::tempdir().expect("carpeta temporal");
+        let transport = MockTransport::new().with_eeprom(
+            epson_info(L3210_PORT, 0x1188),
+            L3210_ID_WITHOUT_BRAND,
+            L3210_RKEY,
+            L3210_WKEY,
+            l3210_memory(),
+        );
+        let backend = l3210_backend(transport, &dir);
+        let printers = backend.detect().expect("detect debe funcionar");
+
+        assert_eq!(printers[0].model.as_deref(), Some("L3210 Series"));
+        let backup = backend
+            .backup_eeprom(&printers[0])
+            .expect("el nombre sin prefijo debe aceptarse");
+        assert_eq!(backup.model, "EPSON L3210 Series");
+    }
+
+    #[test]
+    fn backup_rejects_a_different_model_name_without_reading_eeprom() {
+        let dir = tempfile::tempdir().expect("carpeta temporal");
+        let transport = MockTransport::new().with_eeprom(
+            epson_info(L3210_PORT, 0x1188),
+            L3210_ID_WRONG_MODEL,
+            L3210_RKEY,
+            L3210_WKEY,
+            l3210_memory(),
+        );
+        let backend = l3210_backend(transport.clone(), &dir);
+        let printers = backend.detect().expect("detect debe funcionar");
+
+        let error = backend
+            .backup_eeprom(&printers[0])
+            .expect_err("un modelo distinto debe rechazarse");
+
+        assert!(matches!(error, CoreError::Model(message) if message.contains("se identifica")));
+        assert_eq!(transport.eeprom_read_count(L3210_PORT), 0);
+        assert_eq!(fs::read_dir(dir.path()).expect("carpeta").count(), 0);
     }
 
     #[test]

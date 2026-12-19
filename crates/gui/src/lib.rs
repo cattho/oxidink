@@ -337,6 +337,7 @@ impl OxidinkApp {
         });
         self.scan = Some(receiver);
         self.scan_error = None;
+        self.report = None;
     }
 
     fn is_busy(&self) -> bool {
@@ -576,7 +577,7 @@ impl OxidinkApp {
                 let printers = self.printers.clone();
                 let report = self.report.clone();
 
-                let action = egui::ScrollArea::vertical()
+                let (action, dismiss_report) = egui::ScrollArea::vertical()
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
                         if let Some(error) = &scan_error {
@@ -584,8 +585,9 @@ impl OxidinkApp {
                             ui.add_space(12.0);
                         }
 
+                        let mut dismiss_report = false;
                         if let Some(report) = &report {
-                            report_card(ui, report);
+                            dismiss_report = report_card(ui, report);
                             ui.add_space(12.0);
                         }
 
@@ -609,10 +611,13 @@ impl OxidinkApp {
 
                         ui.add_space(18.0);
                         phase_two_help(ui);
-                        action
+                        (action, dismiss_report)
                     })
                     .inner;
 
+                if dismiss_report {
+                    self.report = None;
+                }
                 if let Some(action) = action {
                     self.handle_action(action, ctx);
                 }
@@ -1195,8 +1200,9 @@ fn path_row(ui: &mut egui::Ui, label: &str, path: &std::path::Path) {
     );
 }
 
-/// Muestra el resultado de la última operación de la Fase 2.
-fn report_card(ui: &mut egui::Ui, report: &Report) {
+/// Muestra el resultado de la última operación de la Fase 2. Devuelve `true`
+/// si la persona usuaria pulsa «Cerrar aviso».
+fn report_card(ui: &mut egui::Ui, report: &Report) -> bool {
     match report {
         Report::Backup(backup) => {
             success_card(ui, "Copia de seguridad verificada", |ui| {
@@ -1307,6 +1313,9 @@ fn report_card(ui: &mut egui::Ui, report: &Report) {
                 });
         }
     }
+
+    ui.add_space(6.0);
+    ui.button("Cerrar aviso").clicked()
 }
 
 fn phase_two_help(ui: &mut egui::Ui) {
