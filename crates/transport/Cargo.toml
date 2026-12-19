@@ -12,3 +12,7 @@ authors.workspace = true
 
 [lints]
 workspace = true
+
+[dependencies]
+nusb = "0.2.9"
+oxidink-core = { path = "../core" }
