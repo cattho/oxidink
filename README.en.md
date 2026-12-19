@@ -7,10 +7,11 @@ written in Rust, with an architecture designed to support multiple manufacturers
 (currently only Epson). Its goal is to provide transparent, auditable utilities
 for printer maintenance, starting with device detection.
 
-> **Status: Phase 1 (read-only).** The only available command is
-> `oxidink detect [--json]`. Oxidink does not write to the printer, does not
-> reset counters, does not read or modify the EEPROM, and does not send print
-> commands.
+> **Status: Phase 1 (read-only).** There is a desktop application
+> (`oxidink-gui`) that runs with a double click, no commands needed, and an
+> equivalent command-line tool (`oxidink detect [--json]`). Oxidink does not
+> write to the printer, does not reset counters, does not read or modify the
+> EEPROM, and does not send print commands.
 
 ## Important warnings
 
@@ -45,6 +46,23 @@ or read, it is still listed with its `error` and the remaining devices are
 processed. On Linux, `nusb` temporarily claims the printer interface and
 re-attaches the kernel driver (`usblp`) when done.
 
+## Desktop application (no commands)
+
+`oxidink-gui` is a desktop window designed to be used with a double click, no
+commands needed:
+
+- It searches automatically for Epson printers connected over USB when opened.
+- It shows one card per printer with the model, manufacturer, port, USB ID, and
+  status; if a read fails, it explains why and gives a platform-specific hint.
+- The **Volver a buscar** ("Search again") button repeats detection after you
+  plug in or turn on the printer.
+- The full IEEE 1284 identification string can be expanded inside each card.
+- It clearly states that Phase 1 is read-only and that resetting counters (in
+  future phases) does not empty the waste ink pads.
+
+Detection runs in the background so the window stays responsive while the USB
+bus is queried.
+
 ## Requirements
 
 - Rust 1.85 or newer (edition 2024), with `rustfmt` and `clippy` for development.
@@ -55,8 +73,19 @@ re-attaches the kernel driver (`usblp`) when done.
 
 ## Build and run
 
+### Desktop application
+
 ```sh
-cargo build --release
+cargo run -p oxidink-gui --release
+```
+
+The executable is written to `target/release/oxidink-gui.exe` on Windows (or
+`target/release/oxidink-gui` on Linux/macOS). Windows release builds do not open
+a console window: you can copy it anywhere and run it with a double click.
+
+### Command line
+
+```sh
 cargo run -p oxidink-cli -- detect
 cargo run -p oxidink-cli -- detect --json
 ```
@@ -69,7 +98,7 @@ cargo install --path crates/cli
 oxidink detect
 ```
 
-## Usage
+## Command-line usage
 
 ```text
 oxidink detect [--json]
@@ -146,14 +175,15 @@ Unplug and reconnect the printer. The rule uses `GROUP="plugdev"` and
 -aG plugdev "$USER"` and log in again) or have an active local session with
 systemd-logind. If your distribution uses a different group, adjust the rule.
 
-`detect` temporarily claims the printer interface: if a print job is running,
-wait for it to finish or pause the queue.
+`detect` and `oxidink-gui` temporarily claim the printer interface: if a print
+job is running, wait for it to finish or pause the queue.
 
 ### Windows
 
-`nusb` uses **WinUSB**. Nothing needs to be installed just to run `detect`: if
-the printer is connected, it is listed with its VID/PID and, if Windows does
-not allow the interface to be opened, the reason is shown on the `Error` line.
+`nusb` uses **WinUSB**. Nothing needs to be installed just to run `detect` or
+`oxidink-gui`: if the printer is connected, it is listed with its VID/PID and,
+if Windows does not allow the interface to be opened, the reason is shown on
+the `Error` line (inside the printer card in `oxidink-gui`).
 
 If you need to read the IEEE 1284 string and the error reports missing access
 or WinUSB, you can install the WinUSB driver with [Zadig](https://zadig.akeo.ie/)
@@ -166,9 +196,9 @@ before running `oxidink`.
 ### macOS
 
 `nusb` uses IOKit and normally needs no special permissions. If the printing
-driver has claimed the interface, `detect` may show an error: close printing
-applications or temporarily remove the printer in *System Settings > Printers &
-Scanners* and try again.
+driver has claimed the interface, `detect` or `oxidink-gui` may show an error:
+close printing applications or temporarily remove the printer in *System
+Settings > Printers & Scanners* and try again.
 
 ## Tests and quality
 
@@ -191,6 +221,7 @@ Linux, Windows, and macOS.
 | `crates/backend-epson` | Epson backend: `detect` over the transport; all other operations return `Unsupported`. |
 | `crates/models` | TOML model database with serde; L220 and L5590 pending hardware verification. |
 | `crates/cli` | `oxidink` binary with `detect [--json]`. |
+| `crates/gui` | `oxidink-gui` desktop application built with egui/eframe: one-click, read-only detection. |
 
 ## Safety and future phases
 

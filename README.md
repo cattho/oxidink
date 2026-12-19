@@ -7,9 +7,11 @@ una arquitectura pensada para soportar varios fabricantes (de momento solo
 Epson). Su objetivo es ofrecer utilidades transparentes y auditables para el
 mantenimiento de impresoras, empezando por la detección.
 
-> **Estado: Fase 1 (solo lectura).** El único comando disponible es
-> `oxidink detect [--json]`. Oxidink no escribe en la impresora, no resetea
-> contadores, no lee ni modifica la EEPROM y no envía comandos de impresión.
+> **Estado: Fase 1 (solo lectura).** Hay una aplicación gráfica
+> (`oxidink-gui`) para usar con doble clic, sin comandos, y un comando de
+> consola equivalente (`oxidink detect [--json]`). Oxidink no escribe en la
+> impresora, no resetea contadores, no lee ni modifica la EEPROM y no envía
+> comandos de impresión.
 
 ## Advertencias importantes
 
@@ -45,6 +47,24 @@ o leer, se muestra con su `error` y el resto se sigue procesando. En Linux,
 `nusb` reclama temporalmente la interfaz de impresora y vuelve a enlazar el
 driver del kernel (`usblp`) al terminar.
 
+## Aplicación gráfica (sin comandos)
+
+`oxidink-gui` es una ventana de escritorio pensada para usar con doble clic,
+sin escribir comandos:
+
+- Al abrirse busca automáticamente impresoras Epson conectadas por USB.
+- Muestra una tarjeta por impresora con el modelo, el fabricante, el puerto, el
+  ID USB y el estado; si una lectura falla, explica el motivo y ofrece una pista
+  según el sistema operativo.
+- El botón **Volver a buscar** repite la detección cuando conectes o enciendas la
+  impresora.
+- La identificación IEEE 1284 completa se puede desplegar dentro de cada tarjeta.
+- Indica claramente que la Fase 1 es de solo lectura y que el reseteo de
+  contadores (en fases futuras) no vacía las almohadillas.
+
+La búsqueda se ejecuta en segundo plano, así que la ventana sigue respondiendo
+mientras se consulta el USB.
+
 ## Requisitos
 
 - Rust 1.85 o superior (edition 2024), con `rustfmt` y `clippy` para desarrollo.
@@ -55,8 +75,19 @@ driver del kernel (`usblp`) al terminar.
 
 ## Compilar y ejecutar
 
+### Aplicación gráfica
+
 ```sh
-cargo build --release
+cargo run -p oxidink-gui --release
+```
+
+El ejecutable queda en `target/release/oxidink-gui.exe` en Windows (o
+`target/release/oxidink-gui` en Linux/macOS). En Windows release no abre consola:
+puedes copiarlo donde quieras y ejecutarlo con doble clic.
+
+### Línea de comandos
+
+```sh
 cargo run -p oxidink-cli -- detect
 cargo run -p oxidink-cli -- detect --json
 ```
@@ -69,7 +100,7 @@ cargo install --path crates/cli
 oxidink detect
 ```
 
-## Uso
+## Uso de la línea de comandos
 
 ```text
 oxidink detect [--json]
@@ -147,14 +178,15 @@ Desconecta y vuelve a conectar la impresora. La regla usa `GROUP="plugdev"` y
 plugdev "$USER"` y vuelve a iniciar sesión) o de tener una sesión local activa
 con systemd-logind. Si tu distribución usa otro grupo, ajusta la regla.
 
-`detect` reclama temporalmente la interfaz de impresora: si hay un trabajo de
-impresión en curso, espera a que termine o pausa la cola.
+`detect` y `oxidink-gui` reclaman temporalmente la interfaz de impresora: si hay
+un trabajo de impresión en curso, espera a que termine o pausa la cola.
 
 ### Windows
 
-`nusb` usa **WinUSB**. Para ejecutar `detect` no hace falta instalar nada: si la
-impresora está conectada, aparece listada con su VID/PID y, si Windows no deja
-abrir la interfaz, se muestra el motivo en la línea `Error`.
+`nusb` usa **WinUSB**. Para ejecutar `detect` o `oxidink-gui` no hace falta
+instalar nada: si la impresora está conectada, aparece listada con su VID/PID y,
+si Windows no deja abrir la interfaz, se muestra el motivo en la línea `Error`
+(en `oxidink-gui`, dentro de la tarjeta de la impresora).
 
 Si necesitas leer la cadena IEEE 1284 y el error indica falta de acceso o de
 WinUSB, puedes instalar el driver WinUSB con [Zadig](https://zadig.akeo.ie/)
@@ -168,9 +200,9 @@ antes de ejecutar `oxidink`.
 ### macOS
 
 `nusb` usa IOKit y normalmente no requiere permisos especiales. Si el driver de
-impresión tiene reclamada la interfaz, `detect` puede mostrar un error: cierra
-las aplicaciones de impresión o elimina temporalmente la impresora en *Ajustes
-> Impresoras y escáneres* y vuelve a intentarlo.
+impresión tiene reclamada la interfaz, `detect` o `oxidink-gui` pueden mostrar un
+error: cierra las aplicaciones de impresión o elimina temporalmente la impresora
+en *Ajustes > Impresoras y escáneres* y vuelve a intentarlo.
 
 ## Pruebas y calidad
 
@@ -193,6 +225,7 @@ Linux, Windows y macOS.
 | `crates/backend-epson` | Backend Epson: `detect` sobre el transporte; el resto de operaciones devuelve `Unsupported`. |
 | `crates/models` | Base de datos TOML de modelos con serde; L220 y L5590 pendientes de verificación. |
 | `crates/cli` | Binario `oxidink` con `detect [--json]`. |
+| `crates/gui` | Aplicación gráfica `oxidink-gui` con egui/eframe: detección con un clic, solo lectura. |
 
 ## Seguridad y fases futuras
 

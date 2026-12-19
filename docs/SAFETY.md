@@ -5,7 +5,8 @@ que deberá cumplir cualquier fase futura que escriba en una impresora.
 
 ## Fase 1: solo lectura
 
-La Fase 1 (`oxidink detect [--json]`) no modifica la impresora:
+La Fase 1 (la aplicación gráfica `oxidink-gui` y el comando
+`oxidink detect [--json]`) no modifica la impresora:
 
 - Solo enumera dispositivos USB y envía la petición estándar USB Printer Class
   `GET_DEVICE_ID` (transferencia de control IN, `bRequest = 0x00`).
