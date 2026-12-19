@@ -115,13 +115,10 @@ impl Transport for UsbTransport {
                 ))
             })?;
 
-        // La clase USB Printer define la interfaz en el byte alto de `wIndex`.
-        // WinUSB exige que el byte bajo coincida con el número de interfaz;
-        // para la interfaz 0 (la habitual en impresoras) ambos valores son 0.
-        #[cfg(target_os = "windows")]
+        // `wIndex` lleva el número de interfaz en el byte bajo (la clase USB
+        // Printer define así la interfaz destinataria). WinUSB exige además que
+        // el byte bajo de `index` coincida con la interfaz reclamada.
         let index = u16::from(interface_number);
-        #[cfg(not(target_os = "windows"))]
-        let index = u16::from(interface_number) << 8;
 
         let response = interface
             .control_in(
