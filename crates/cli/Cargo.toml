@@ -24,3 +24,7 @@ oxidink-core = { path = "../core" }
 oxidink-transport = { path = "../transport" }
 serde_json = "1.0"
 thiserror = "2.0"
+
+[dev-dependencies]
+crc32fast = "1.5"
+tempfile = "3"
