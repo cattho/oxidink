@@ -12,3 +12,7 @@ authors.workspace = true
 
 [lints]
 workspace = true
+
+[dependencies]
+oxidink-core = { path = "../core" }
+oxidink-transport = { path = "../transport" }
