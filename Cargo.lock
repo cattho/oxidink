@@ -2269,8 +2269,11 @@ dependencies = [
 name = "oxidink-backend-epson"
 version = "0.1.0"
 dependencies = [
+ "crc32fast",
  "oxidink-core",
+ "oxidink-models",
  "oxidink-transport",
+ "tempfile",
 ]
 
 [[package]]
