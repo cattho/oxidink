@@ -78,14 +78,123 @@ impl PrinterStatus {
     }
 }
 
-/// Copia de seguridad de la EEPROM.
-///
-/// Tipo provisional: se completará en fases posteriores cuando se implemente
-/// `backup_eeprom`.
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
+/// Copia de seguridad íntegra de la EEPROM guardada y verificada en disco.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EepromBackup {
-    /// Contenido crudo leído de la EEPROM.
+    /// Modelo verificado de la impresora (nombre de la base de modelos).
+    pub model: String,
+    /// Puerto USB de la impresora.
+    pub port: String,
+    /// Primera dirección leída (inclusive).
+    pub start: u16,
+    /// Última dirección leída (inclusive).
+    pub end: u16,
+    /// Contenido crudo de la EEPROM, desde `start` hasta `end`.
     pub bytes: Vec<u8>,
+    /// Suma de comprobación CRC-32 de `bytes`.
+    pub checksum: u32,
+    /// Ruta del archivo guardado y verificado de nuevo desde el disco.
+    pub path: std::path::PathBuf,
+}
+
+/// Cambio previsto para una dirección en el reseteo de contadores.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WasteResetEntry {
+    /// Dirección de la EEPROM.
+    pub address: u16,
+    /// Valor actual leído de la impresora.
+    pub current: u8,
+    /// Valor objetivo del reseteo.
+    pub target: u8,
+}
+
+impl WasteResetEntry {
+    /// Indica si el valor actual difiere del objetivo y hay que escribir.
+    #[must_use]
+    pub const fn needs_write(&self) -> bool {
+        self.current != self.target
+    }
+}
+
+/// Plan de reseteo de contadores preparado a partir de una copia verificada.
+///
+/// Lo devuelve [`PrinterBackend::prepare_waste_reset`] sin escribir nada en la
+/// impresora. La interfaz debe mostrar el plan, la ruta de la copia y los
+/// riesgos antes de pedir la confirmación explícita del usuario.
+///
+/// [`PrinterBackend::prepare_waste_reset`]: crate::PrinterBackend::prepare_waste_reset
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WasteResetPlan {
+    /// Modelo verificado de la impresora.
+    pub model: String,
+    /// Puerto USB de la impresora.
+    pub port: String,
+    /// Descripción de la operación de reseteo.
+    pub description: String,
+    /// Ruta de la copia de seguridad verificada previa.
+    pub backup_path: std::path::PathBuf,
+    /// Suma de comprobación de la copia previa.
+    pub backup_checksum: u32,
+    /// Valores actuales y objetivo de cada dirección implicada.
+    pub entries: Vec<WasteResetEntry>,
+}
+
+impl WasteResetPlan {
+    /// Itera por los cambios que realmente requieren escritura.
+    pub fn pending(&self) -> impl Iterator<Item = &WasteResetEntry> {
+        self.entries.iter().filter(|entry| entry.needs_write())
+    }
+}
+
+/// Confirmación afirmativa explícita del usuario para una escritura.
+///
+/// Solo puede construirse a partir de una frase escrita por el usuario; no
+/// existe un valor por defecto ni una forma de autoconfirmarla.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExplicitConfirmation {
+    phrase: String,
+}
+
+impl ExplicitConfirmation {
+    /// Frase exacta que debe escribir el usuario para confirmar.
+    pub const PHRASE: &'static str = "RESETEAR";
+
+    /// Crea la confirmación solo si el texto del usuario coincide exactamente
+    /// con [`ExplicitConfirmation::PHRASE`] (se ignoran espacios exteriores).
+    #[must_use]
+    pub fn from_user_input(input: &str) -> Option<Self> {
+        let trimmed = input.trim();
+        if trimmed == Self::PHRASE {
+            Some(Self {
+                phrase: trimmed.to_owned(),
+            })
+        } else {
+            None
+        }
+    }
+
+    /// Frase confirmada por el usuario.
+    #[must_use]
+    pub fn phrase(&self) -> &str {
+        &self.phrase
+    }
+}
+
+/// Resultado verificado de un reseteo de contadores.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WasteResetOutcome {
+    /// Modelo verificado de la impresora.
+    pub model: String,
+    /// Puerto USB de la impresora.
+    pub port: String,
+    /// Ruta de la copia de seguridad previa.
+    pub backup_path: std::path::PathBuf,
+    /// Suma de comprobación de la copia previa.
+    pub backup_checksum: u32,
+    /// Bytes escritos realmente `(dirección, valor)`.
+    pub written: Vec<(u16, u8)>,
+    /// Valores finales releídos y verificados para todas las direcciones.
+    pub final_values: Vec<(u16, u8)>,
 }
 
 #[cfg(test)]

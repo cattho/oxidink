@@ -18,4 +18,7 @@ pub mod types;
 pub use backend::PrinterBackend;
 pub use error::{CoreError, Result};
 pub use ieee1284::{DeviceId, DeviceIdField};
-pub use types::{DetectedPrinter, EepromBackup, PrinterStatus};
+pub use types::{
+    DetectedPrinter, EepromBackup, ExplicitConfirmation, PrinterStatus, WasteResetEntry,
+    WasteResetOutcome, WasteResetPlan,
+};

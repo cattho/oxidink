@@ -11,8 +11,8 @@ use thiserror::Error;
 /// Error devuelto por las operaciones del núcleo y de los backends.
 #[derive(Debug, Error, Clone, PartialEq, Eq)]
 pub enum CoreError {
-    /// La operación existe en el trait, pero todavía no está implementada.
-    #[error("operación no disponible en la Fase 1 (solo lectura): {0}")]
+    /// La operación no está implementada por el backend.
+    #[error("operación no soportada: {0}")]
     Unsupported(&'static str),
 
     /// Fallo al comunicarse con el dispositivo o al enumerarlo.
@@ -22,6 +22,14 @@ pub enum CoreError {
     /// Los datos recibidos no tienen el formato esperado.
     #[error("datos inválidos: {0}")]
     InvalidData(String),
+
+    /// El modelo de la impresora no tiene una especificación verificada.
+    #[error("modelo no verificado: {0}")]
+    Model(String),
+
+    /// Fallo al guardar o verificar archivos de respaldo.
+    #[error("error de almacenamiento: {0}")]
+    Storage(String),
 }
 
 /// Alias de resultado para el núcleo.
