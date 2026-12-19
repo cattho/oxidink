@@ -6,6 +6,7 @@ resolver = "3"
 members = [
     "crates/core",
     "crates/transport",
+    "crates/usbprint",
     "crates/backend-epson",
     "crates/models",
     "crates/cli",

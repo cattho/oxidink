@@ -32,7 +32,7 @@ pub const MAX_DEVICE_ID_RESPONSE_LEN: u16 = 1024;
 const CONTROL_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[cfg(target_os = "windows")]
-const ACCESS_HINT: &str = "en Windows puede hacer falta el driver WinUSB (por ejemplo con Zadig) y que la impresora no esté en uso";
+const ACCESS_HINT: &str = "en Windows se intentó primero la lectura nativa con el driver usbprint; si falla, puede hacer falta WinUSB (por ejemplo con Zadig) y que la impresora no esté en uso";
 
 #[cfg(target_os = "linux")]
 const ACCESS_HINT: &str = "en Linux revisa las reglas udev y que la impresora no esté en uso";
@@ -97,50 +97,70 @@ impl Transport for UsbTransport {
         };
         let port = &device.info.port;
 
-        let usb_device = info.open().wait().map_err(|error| {
-            CoreError::Transport(format!("no se pudo abrir {port}: {error} ({ACCESS_HINT})"))
+        // En Windows, el driver `usbprint` es dueño de la interfaz de impresión
+        // y ofrece un IOCTL de solo lectura para la identificación. Se intenta
+        // primero para no reclamar la interfaz ni sustituir el driver de Epson.
+        #[cfg(target_os = "windows")]
+        if let Some(id) = read_via_usbprint(info) {
+            return Ok(id);
+        }
+
+        read_via_nusb(info, port)
+    }
+}
+
+/// Lee la identificación mediante `nusb` (WinUSB, libusb o IOKit).
+fn read_via_nusb(info: &DeviceInfo, port: &str) -> Result<String> {
+    let usb_device = info.open().wait().map_err(|error| {
+        CoreError::Transport(format!("no se pudo abrir {port}: {error} ({ACCESS_HINT})"))
+    })?;
+
+    let interface_number = info
+        .interfaces()
+        .find(|interface| interface.class() == USB_CLASS_PRINTER)
+        .map_or(0, |interface| interface.interface_number());
+
+    let interface = usb_device
+        .detach_and_claim_interface(interface_number)
+        .wait()
+        .map_err(|error| {
+            CoreError::Transport(format!(
+                "no se pudo reclamar la interfaz {interface_number} de {port}: {error} ({ACCESS_HINT})"
+            ))
         })?;
 
-        let interface_number = info
-            .interfaces()
-            .find(|interface| interface.class() == USB_CLASS_PRINTER)
-            .map_or(0, |interface| interface.interface_number());
+    // `wIndex` lleva el número de interfaz en el byte bajo (la clase USB
+    // Printer define así la interfaz destinataria). WinUSB exige además que
+    // el byte bajo de `index` coincida con la interfaz reclamada.
+    let index = u16::from(interface_number);
 
-        let interface = usb_device
-            .detach_and_claim_interface(interface_number)
-            .wait()
-            .map_err(|error| {
-                CoreError::Transport(format!(
-                    "no se pudo reclamar la interfaz {interface_number} de {port}: {error} ({ACCESS_HINT})"
-                ))
-            })?;
+    let response = interface
+        .control_in(
+            ControlIn {
+                control_type: ControlType::Class,
+                recipient: Recipient::Interface,
+                request: GET_DEVICE_ID_REQUEST,
+                value: 0,
+                index,
+                length: MAX_DEVICE_ID_RESPONSE_LEN,
+            },
+            CONTROL_TIMEOUT,
+        )
+        .wait()
+        .map_err(|error| {
+            CoreError::Transport(format!(
+                "fallo al leer la cadena IEEE 1284 de {port}: {error}"
+            ))
+        })?;
 
-        // `wIndex` lleva el número de interfaz en el byte bajo (la clase USB
-        // Printer define así la interfaz destinataria). WinUSB exige además que
-        // el byte bajo de `index` coincida con la interfaz reclamada.
-        let index = u16::from(interface_number);
+    decode_device_id_response(&response)
+}
 
-        let response = interface
-            .control_in(
-                ControlIn {
-                    control_type: ControlType::Class,
-                    recipient: Recipient::Interface,
-                    request: GET_DEVICE_ID_REQUEST,
-                    value: 0,
-                    index,
-                    length: MAX_DEVICE_ID_RESPONSE_LEN,
-                },
-                CONTROL_TIMEOUT,
-            )
-            .wait()
-            .map_err(|error| {
-                CoreError::Transport(format!(
-                    "fallo al leer la cadena IEEE 1284 de {port}: {error}"
-                ))
-            })?;
-
-        decode_device_id_response(&response)
-    }
+/// Lee la identificación con el IOCTL de solo lectura del driver `usbprint`.
+#[cfg(target_os = "windows")]
+fn read_via_usbprint(info: &DeviceInfo) -> Option<String> {
+    let response = oxidink_usbprint::read_ieee1284_id(info.vendor_id(), info.product_id())?;
+    decode_usbprint_response(&response).ok()
 }
 
 /// Decodifica la respuesta USB de `GET_DEVICE_ID`.
@@ -186,6 +206,51 @@ pub fn decode_device_id_response(response: &[u8]) -> Result<String> {
     if payload.is_empty() {
         return Err(CoreError::InvalidData(
             "la cadena IEEE 1284 recibida está vacía".to_owned(),
+        ));
+    }
+
+    Ok(String::from_utf8_lossy(payload).into_owned())
+}
+
+/// Decodifica la respuesta de `IOCTL_USBPRINT_GET_1284_ID`.
+///
+/// El driver `usbprint` devuelve un prefijo de dos bytes, la cadena IEEE 1284
+/// y, en algunas versiones, un terminador nulo. El prefijo debería ser la
+/// longitud en big-endian, pero se han observado drivers que lo rellenan de
+/// forma irregular (por ejemplo, `AB AB` para una cadena de 169 bytes). Por eso
+/// se intenta primero el formato estándar y, si la longitud no es válida, se
+/// descarta el prefijo cuando sus dos bytes no son imprimibles.
+///
+/// # Errors
+///
+/// Devuelve [`CoreError::InvalidData`] si la respuesta está vacía o solo
+/// contiene el prefijo.
+pub fn decode_usbprint_response(response: &[u8]) -> Result<String> {
+    if let Ok(id) = decode_device_id_response(response) {
+        return Ok(id);
+    }
+
+    let mut end = response.len();
+    while end > 0 && response[end - 1] == 0 {
+        end -= 1;
+    }
+    let response = &response[..end];
+
+    if response.len() < 3 {
+        return Err(CoreError::InvalidData(
+            "la respuesta del driver usbprint está vacía".to_owned(),
+        ));
+    }
+
+    let payload = if !response[0].is_ascii_graphic() && !response[1].is_ascii_graphic() {
+        &response[2..]
+    } else {
+        response
+    };
+
+    if payload.is_empty() {
+        return Err(CoreError::InvalidData(
+            "la respuesta del driver usbprint está vacía".to_owned(),
         ));
     }
 
@@ -329,6 +394,59 @@ mod tests {
         ));
         assert!(matches!(
             decode_device_id_response(&[0x00, 0x03, 0x00]),
+            Err(CoreError::InvalidData(_))
+        ));
+    }
+
+    #[test]
+    fn decodes_usbprint_response_with_valid_prefix() {
+        let response = response_with_big_endian_length(EPSON_ID);
+
+        let decoded = decode_usbprint_response(&response).expect("debe decodificar");
+
+        assert_eq!(decoded, EPSON_ID);
+    }
+
+    #[test]
+    fn decodes_usbprint_response_with_malformed_prefix() {
+        let mut response = vec![0xAB, 0xAB];
+        response.extend_from_slice(EPSON_ID.as_bytes());
+
+        let decoded = decode_usbprint_response(&response).expect("debe decodificar");
+
+        assert_eq!(decoded, EPSON_ID);
+    }
+
+    #[test]
+    fn decodes_usbprint_response_without_prefix() {
+        let decoded = decode_usbprint_response(EPSON_ID.as_bytes()).expect("debe decodificar");
+
+        assert_eq!(decoded, EPSON_ID);
+    }
+
+    #[test]
+    fn decodes_usbprint_response_with_trailing_nuls() {
+        let mut response = vec![0xAB, 0xAB];
+        response.extend_from_slice(EPSON_ID.as_bytes());
+        response.extend_from_slice(&[0, 0, 0]);
+
+        let decoded = decode_usbprint_response(&response).expect("debe decodificar");
+
+        assert_eq!(decoded, EPSON_ID);
+    }
+
+    #[test]
+    fn rejects_empty_usbprint_response() {
+        assert!(matches!(
+            decode_usbprint_response(&[]),
+            Err(CoreError::InvalidData(_))
+        ));
+        assert!(matches!(
+            decode_usbprint_response(&[0xAB, 0xAB]),
+            Err(CoreError::InvalidData(_))
+        ));
+        assert!(matches!(
+            decode_usbprint_response(&[0, 0, 0]),
             Err(CoreError::InvalidData(_))
         ));
     }

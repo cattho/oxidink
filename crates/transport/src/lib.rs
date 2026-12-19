@@ -20,7 +20,9 @@ mod mock;
 mod usb;
 
 pub use mock::MockTransport;
-pub use usb::{MAX_DEVICE_ID_RESPONSE_LEN, UsbTransport, decode_device_id_response};
+pub use usb::{
+    MAX_DEVICE_ID_RESPONSE_LEN, UsbTransport, decode_device_id_response, decode_usbprint_response,
+};
 
 /// Información de un dispositivo USB obtenida durante la enumeración.
 ///

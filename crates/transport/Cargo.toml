@@ -16,3 +16,6 @@ workspace = true
 [dependencies]
 nusb = "0.2.9"
 oxidink-core = { path = "../core" }
+
+[target.'cfg(windows)'.dependencies]
+oxidink-usbprint = { path = "../usbprint" }

@@ -1,0 +1,26 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Oxidink: obra basada en reinkpy y modificada para Oxidink. Véase LICENSE y NOTICE.
+
+[package]
+name = "oxidink-usbprint"
+description = "Lectura de la identificación IEEE 1284 con el driver usbprint de Windows"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+
+# Este crate aísla las llamadas `unsafe` a Win32. El resto del workspace
+# mantiene `unsafe_code = "forbid"`; aquí se permite de forma explícita y
+# acotada para poder usar CreateFileW/DeviceIoControl.
+[lints.rust]
+unsafe_code = "allow"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Storage_FileSystem",
+    "Win32_System_IO",
+] }
+winreg = "0.56"
