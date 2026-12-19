@@ -4,7 +4,7 @@
 // de Daniel Gerber y colaboradores, y modificada para Oxidink.
 // Véase LICENSE y NOTICE.
 
-//! Lectura con el driver `usbprint` de Windows (solo lectura).
+//! Lectura nativa y sesión D4 controlada con el driver `usbprint` de Windows.
 //!
 //! En Windows, las impresoras USB suelen estar gestionadas por el driver
 //! `usbprint`, que es dueño de la interfaz de impresión. `nusb`/WinUSB no puede
@@ -14,19 +14,22 @@
 //! - `IOCTL_USBPRINT_GET_1284_ID`: cadena de identificación IEEE 1284.
 //! - `IOCTL_USBPRINT_GET_LPT_STATUS`: estado básico del puerto.
 //!
-//! Este crate los utiliza sin sustituir el driver de impresión ni interrumpir
-//! la impresión.
+//! Además, [`RawPrinter`] abre la interfaz `usbprint` como archivo para enviar
+//! y recibir los paquetes de la sesión IEEE 1284.4 (D4) y acceder a la EEPROM
+//! con el mismo conducto que el monitor de puerto USB, sin sustituir el driver
+//! de impresión. Esa sesión puede escribir, así que el resto de Oxidink solo la
+//! usa para lecturas de respaldo y, tras copia verificada y confirmación
+//! explícita, para escrituras limitadas y verificadas (véase `docs/SAFETY.md`).
 //!
 //! Este es el único crate del workspace que contiene código `unsafe`: las
-//! llamadas a `CreateFileW`, `DeviceIoControl` y `CloseHandle`. El resto del
-//! workspace mantiene `unsafe_code = "forbid"`. La operación es estrictamente
-//! de lectura: abre la interfaz con acceso 0 y solo envía esos IOCTL.
+//! llamadas a `CreateFileW`, `ReadFile`, `WriteFile`, `DeviceIoControl` y
+//! `CloseHandle`. El resto del workspace mantiene `unsafe_code = "forbid"`.
 
 #[cfg(windows)]
 mod windows;
 
 #[cfg(windows)]
-pub use windows::{read_ieee1284_id, read_port_status};
+pub use windows::{RawPrinter, read_ieee1284_id, read_port_status};
 
 /// En sistemas que no son Windows no hay una ruta equivalente; se devuelve
 /// `None` para que el transporte use `nusb`.
