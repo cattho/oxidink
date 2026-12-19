@@ -1,0 +1,9 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+#
+# Oxidink: reglas udev para permitir el acceso USB a impresoras Epson
+# (Vendor ID 0x04b8). Copiar a /etc/udev/rules.d/99-oxidink.rules y recargar:
+#   sudo udevadm control --reload-rules && sudo udevadm trigger
+#
+# Ajusta GROUP si tu distribución no usa "plugdev". TAG+="uaccess" concede
+# acceso a la sesión local activa en sistemas con systemd-logind.
+SUBSYSTEM=="usb", ATTR{idVendor}=="04b8", MODE="0660", GROUP="plugdev", TAG+="uaccess"

@@ -1,0 +1,216 @@
+Español | [English](README.en.md)
+
+# Oxidink
+
+Oxidink es una alternativa libre a Epson Adjustment Program escrita en Rust, con
+una arquitectura pensada para soportar varios fabricantes (de momento solo
+Epson). Su objetivo es ofrecer utilidades transparentes y auditables para el
+mantenimiento de impresoras, empezando por la detección.
+
+> **Estado: Fase 1 (solo lectura).** El único comando disponible es
+> `oxidink detect [--json]`. Oxidink no escribe en la impresora, no resetea
+> contadores, no lee ni modifica la EEPROM y no envía comandos de impresión.
+
+## Advertencias importantes
+
+- **El reseteo de contadores no vacía las almohadillas.** En fases futuras,
+  poner el contador de tinta residual a cero **no** vacía ni sustituye las
+  almohadillas ni el depósito de tinta residual. Si están saturados, la tinta
+  puede derramarse y dañar la impresora o el entorno. El mantenimiento físico
+  debe hacerlo personal cualificado.
+- **Uso bajo tu propio riesgo.** Oxidink se distribuye sin garantía
+  (AGPL-3.0-or-later). Un uso indebido puede dañar la impresora o anular su
+  garantía.
+- **Sin afiliación con Seiko Epson.** Oxidink no está afiliado, patrocinado ni
+  respaldado por Seiko Epson Corporation. «Epson» es una marca de Seiko Epson
+  Corporation y se usa únicamente para describir compatibilidad.
+- Lee [`docs/SAFETY.md`](docs/SAFETY.md) antes de usar cualquier fase futura que
+  escriba en la impresora.
+
+## Qué hace `oxidink detect`
+
+`oxidink detect` (Fase 1, solo lectura):
+
+1. Enumera los dispositivos USB conectados mediante
+   [`nusb`](https://github.com/kevinmehall/nusb).
+2. Filtra los que tienen Vendor ID `0x04b8` (Seiko Epson).
+3. Lee la cadena IEEE 1284 con la petición estándar USB Printer Class
+   `GET_DEVICE_ID` (transferencia de control **IN**, `bRequest = 0x00`).
+4. Extrae `MFG` (fabricante) y `MDL` (modelo) de la cadena, con respaldo en los
+   descriptores USB si faltan.
+5. Muestra fabricante, modelo y puerto.
+
+No se usa D4/EJL ni SNMP en esta fase. Si un dispositivo Epson no se puede abrir
+o leer, se muestra con su `error` y el resto se sigue procesando. En Linux,
+`nusb` reclama temporalmente la interfaz de impresora y vuelve a enlazar el
+driver del kernel (`usblp`) al terminar.
+
+## Requisitos
+
+- Rust 1.85 o superior (edition 2024), con `rustfmt` y `clippy` para desarrollo.
+- En Windows con el toolchain GNU (`x86_64-pc-windows-gnu`), `nusb` compila
+  `windows-sys` y necesita `dlltool.exe` de MinGW-w64 en el `PATH` (por ejemplo,
+  el paquete `mingw-w64-x86_64-binutils` de MSYS2). Con el toolchain MSVC y
+  Visual Studio Build Tools no hace falta nada adicional.
+
+## Compilar y ejecutar
+
+```sh
+cargo build --release
+cargo run -p oxidink-cli -- detect
+cargo run -p oxidink-cli -- detect --json
+```
+
+El binario se genera en `target/release/oxidink` (`oxidink.exe` en Windows).
+También puedes instalarlo en `~/.cargo/bin`:
+
+```sh
+cargo install --path crates/cli
+oxidink detect
+```
+
+## Uso
+
+```text
+oxidink detect [--json]
+```
+
+| Opción | Descripción |
+| --- | --- |
+| `--json` | Muestra el resultado como un array JSON. |
+
+Códigos de salida: `0` si la detección termina (aunque no haya impresoras) y `1`
+si falla la enumeración USB o la escritura de la salida.
+
+### Salida esperada con una Epson L220
+
+Ejemplo orientativo en Linux. El texto exacto del modelo, el Product ID, el
+puerto y la cadena IEEE 1284 dependen del firmware y de la conexión; en Windows
+el puerto suele tener la forma `usb:<cadena de puertos>`, por ejemplo `usb:1.4`:
+
+```text
+$ oxidink detect
+Impresoras Epson detectadas: 1
+
+Fabricante : EPSON
+Modelo     : EPSON L220 Series
+Puerto     : usb:001:004
+ID USB     : 04b8:XXXX
+```
+
+`XXXX` es el Product ID que devuelva tu impresora; no se incluye en el
+repositorio porque no se ha verificado con hardware. Si la lectura de la cadena
+IEEE 1284 falla, la salida incluye una línea adicional con el detalle y una
+pista según el sistema operativo:
+
+```text
+Error      : no se pudo abrir usb:001:004: <detalle> (<pista de permisos>)
+```
+
+La versión JSON tiene esta forma (ejemplo con datos simulados; `product_id: 1` y
+la cadena IEEE 1284 son ilustrativos):
+
+```json
+[
+  {
+    "error": null,
+    "manufacturer": "EPSON",
+    "model": "EPSON L220 Series",
+    "port": "usb:001:004",
+    "product_id": 1,
+    "raw_device_id": "MFG:EPSON;CMD:ESCPL2,BDC;MDL:EPSON L220 Series;CLS:PRINTER;DES:EPSON L220 Series;",
+    "vendor_id": 1208
+  }
+]
+```
+
+`vendor_id` y `product_id` son números decimales en JSON (`1208` = `0x04b8`). Si
+no hay impresoras Epson, `detect` imprime un mensaje y `detect --json` devuelve
+`[]`.
+
+## Permisos USB por sistema operativo
+
+### Linux
+
+Las reglas udev incluidas en
+[`packaging/linux/99-oxidink.rules`](packaging/linux/99-oxidink.rules) dan
+acceso al usuario a los dispositivos USB de Epson:
+
+```sh
+sudo cp packaging/linux/99-oxidink.rules /etc/udev/rules.d/99-oxidink.rules
+sudo udevadm control --reload-rules
+sudo udevadm trigger
+```
+
+Desconecta y vuelve a conectar la impresora. La regla usa `GROUP="plugdev"` y
+`TAG+="uaccess"`: asegúrate de pertenecer al grupo `plugdev` (`sudo usermod -aG
+plugdev "$USER"` y vuelve a iniciar sesión) o de tener una sesión local activa
+con systemd-logind. Si tu distribución usa otro grupo, ajusta la regla.
+
+`detect` reclama temporalmente la interfaz de impresora: si hay un trabajo de
+impresión en curso, espera a que termine o pausa la cola.
+
+### Windows
+
+`nusb` usa **WinUSB**. Para ejecutar `detect` no hace falta instalar nada: si la
+impresora está conectada, aparece listada con su VID/PID y, si Windows no deja
+abrir la interfaz, se muestra el motivo en la línea `Error`.
+
+Si necesitas leer la cadena IEEE 1284 y el error indica falta de acceso o de
+WinUSB, puedes instalar el driver WinUSB con [Zadig](https://zadig.akeo.ie/)
+para la interfaz de la impresora. **Advertencia:** sustituir el driver de
+impresión por WinUSB puede hacer que la impresora deje de imprimir por USB con
+Windows y con el software de Epson; para volver atrás, desinstala el
+dispositivo en el Administrador de dispositivos y reinstala el driver de Epson.
+Cierra Epson Status Monitor y cualquier aplicación que esté usando la impresora
+antes de ejecutar `oxidink`.
+
+### macOS
+
+`nusb` usa IOKit y normalmente no requiere permisos especiales. Si el driver de
+impresión tiene reclamada la interfaz, `detect` puede mostrar un error: cierra
+las aplicaciones de impresión o elimina temporalmente la impresora en *Ajustes
+> Impresoras y escáneres* y vuelve a intentarlo.
+
+## Pruebas y calidad
+
+```sh
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets --all-features -- -D warnings
+cargo test --workspace
+```
+
+Las pruebas no necesitan impresora: usan `MockTransport`. La integración continua
+(`.github/workflows/ci.yml`) ejecuta formato, Clippy, pruebas y compilación en
+Linux, Windows y macOS.
+
+## Estructura del proyecto
+
+| Crate | Descripción |
+| --- | --- |
+| `crates/core` | Tipos comunes, errores, trait `PrinterBackend` y parser IEEE 1284. |
+| `crates/transport` | Trait `Transport`, `UsbTransport` (nusb, solo lectura) y `MockTransport`. |
+| `crates/backend-epson` | Backend Epson: `detect` sobre el transporte; el resto de operaciones devuelve `Unsupported`. |
+| `crates/models` | Base de datos TOML de modelos con serde; L220 y L5590 pendientes de verificación. |
+| `crates/cli` | Binario `oxidink` con `detect [--json]`. |
+
+## Seguridad y fases futuras
+
+La Fase 1 es estrictamente de solo lectura. Cualquier escritura futura (copia de
+seguridad de EEPROM, reseteo de contadores, etc.) deberá cumplir las reglas de
+[`docs/SAFETY.md`](docs/SAFETY.md): copia de seguridad previa de la EEPROM,
+confirmación explícita del usuario y verificación posterior. Las operaciones
+`read_status`, `backup_eeprom` y `reset_waste_counter` ya existen en el trait
+`PrinterBackend`, pero devuelven `CoreError::Unsupported`.
+
+## Licencia y créditos
+
+Oxidink se distribuye bajo **AGPL-3.0-or-later**. Consulta [`LICENSE`](LICENSE) y
+[`NOTICE`](NOTICE).
+
+Oxidink es una obra basada en [reinkpy](https://codeberg.org/atufi/reinkpy) de
+Daniel Gerber y colaboradores, y modificada para Oxidink. `NOTICE` reconoce
+también a otros proyectos de referencia (reinkpy-fix, ReInk y
+epson-printer-snmp). Oxidink no copia la base de datos de modelos, direcciones
+de memoria ni claves de escritura de esos proyectos; las entradas de L220 y
+L5590 están pendientes de verificación con hardware.
