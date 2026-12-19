@@ -268,7 +268,10 @@ mod tests {
         assert_eq!(printer["model"], "EPSON L220 Series");
         assert_eq!(printer["raw_device_id"], L220_ID);
         assert!(printer["error"].is_null());
-        assert!(json.ends_with('\n'));
+        assert_eq!(
+            json,
+            "[\n  {\n    \"error\": null,\n    \"manufacturer\": \"EPSON\",\n    \"model\": \"EPSON L220 Series\",\n    \"port\": \"usb:001:004\",\n    \"product_id\": 1,\n    \"raw_device_id\": \"MFG:EPSON;CMD:ESCPL2,BDC;MDL:EPSON L220 Series;CLS:PRINTER;DES:EPSON L220 Series;\",\n    \"vendor_id\": 1208\n  }\n]\n"
+        );
     }
 
     #[test]
