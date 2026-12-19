@@ -49,7 +49,7 @@ epson-printer-snmp
   Author: Zedeldi and contributors
   Source: https://github.com/Zedeldi/epson-printer-snmp
   License: GPL-3.0
-  Role: reference for Epson SNMP read operations (not used in the read-only phase).
+  Role: reference for Epson SNMP read operations (not used by Oxidink).
 
 Third-party Rust crates are used under their respective licenses; see Cargo.lock
 and the crates' own license files for details.

@@ -9,27 +9,40 @@ for printer maintenance, starting with device detection. The desktop
 application targets Windows first; Linux and macOS are also supported because
 the USB transport is cross-platform.
 
-> **Status: Phase 1 (read-only).** There is a desktop application
+> **Status: Phase 2 (backup and reset).** There is a desktop application
 > (`oxidink-gui`) that runs with a double click, no commands needed, and
-> equivalent command-line tools (`oxidink detect [--json]` and
-> `oxidink status [--json]`). Oxidink does not write to the printer, does not
-> reset counters, does not read or modify the EEPROM, and does not send print
-> commands.
+> equivalent command-line tools:
+>
+> - `oxidink detect [--json]` and `oxidink status [--json]`: detection, basic
+>   status, and IEEE 1284 identification (read-only).
+> - `oxidink backup [--port PORT] [--dir DIR] [--json]`: full EEPROM backup,
+>   read twice and verified on disk. It does not write to the printer.
+> - `oxidink reset [--port PORT] [--dir DIR] [--json]`: verified backup, explicit
+>   confirmation by typing `RESETEAR`, limited write, and post-write
+>   verification with rollback if anything fails.
+>
+> EEPROM D4 is validated for reading with a real **Epson L3210 Series**
+> (`04b8:1188`). Only that model has verified EEPROM and reset data; L220 and
+> L5590 still have no EEPROM data. The reset only sets the counter to zero and
+> **does not** empty the ink pads.
 
 ## Important warnings
 
-- **Resetting counters does not empty the waste ink pads.** In future phases,
-  setting the waste ink counter back to zero **does not** empty or replace the
-  waste ink pads or the waste ink tank. If they are saturated, ink may leak and
-  damage the printer or its surroundings. Physical maintenance must be
-  performed by qualified personnel.
+- **Resetting counters does not empty the waste ink pads.** Setting the waste
+  ink counter back to zero **does not** empty or replace the waste ink pads or
+  the waste ink tank. If they are saturated, ink may leak and damage the printer
+  or its surroundings. Physical maintenance must be performed by qualified
+  personnel.
+- **Back up first.** Every write requires a verified EEPROM backup and an
+  explicit confirmation showing model, port, operation, and risks. Always keep
+  your backups.
 - **Use at your own risk.** Oxidink is distributed without warranty
   (AGPL-3.0-or-later). Misuse may damage the printer or void its warranty.
 - **Not affiliated with Seiko Epson.** Oxidink is not affiliated with, sponsored
   by, or endorsed by Seiko Epson Corporation. "Epson" is a trademark of Seiko
   Epson Corporation and is used only to describe compatibility.
-- Read [`docs/SAFETY.md`](docs/SAFETY.md) (in Spanish) before using any future
-  phase that writes to the printer.
+- Read [`docs/SAFETY.md`](docs/SAFETY.md) (in Spanish) before using backup or
+  reset.
 
 ## Quick start on Windows
 
@@ -42,6 +55,13 @@ with no commands:
 2. Turn on and connect the Epson printer over USB.
 3. Press **Volver a buscar** if you connected it after opening the application.
    The card shows the model, port, and basic status of the USB port.
+4. On an Epson L3210 Series card:
+   - **Crear copia de seguridad** reads the EEPROM twice, verifies the file
+     (CRC-32), and shows its path. It writes nothing to the printer.
+   - **Resetear contador...** first creates a verified backup and opens a dialog
+     with model, port, operation, changes, and risks; it only writes if you type
+     exactly `RESETEAR` and press **Escribir y verificar reseteo**. It then
+     verifies all addresses and rolls back if anything fails.
 
 The executable is portable and does not need Rust installed on the machine
 where it runs. On Windows there are no udev rules or Linux permissions to set
@@ -63,9 +83,9 @@ up: the Linux and macOS sections are for users of those systems or for CI.
    to the USB descriptors when they are missing.
 5. Prints manufacturer, model, and port.
 
-D4/EJL and SNMP are not used in this phase. If an Epson device cannot be opened
-or read, it is still listed with its `error` and the remaining devices are
-processed. On Windows, the `usbprint` route neither claims the interface nor
+`detect` and `status` do not use D4/EJL or SNMP. If an Epson device cannot be
+opened or read, it is still listed with its `error` and the remaining devices
+are processed. On Windows, the `usbprint` route neither claims the interface nor
 touches the printing driver. On Linux, `nusb` temporarily claims the printer
 interface and re-attaches the kernel driver (`usblp`) when done.
 
@@ -84,8 +104,69 @@ for each one, reads the basic port status:
 
 This is a basic status: it does **not** provide ink levels, the waste ink
 counter, or detailed Epson maintenance errors, and it does not read the EEPROM.
-The `backup_eeprom` and `reset_waste_counter` operations remain unavailable.
 Tested with an Epson L3210 Series (`04b8:1188`): idle returns `0x18`.
+
+## What `oxidink backup` does
+
+`oxidink backup [--port PORT] [--dir DIR] [--json]` creates a verified EEPROM
+backup without writing to the printer:
+
+1. Resolves the model by VID/PID and checks that it has verified EEPROM data.
+   Only the Epson L3210 Series (`04b8:1188`) does; other models are rejected
+   with a clear error.
+2. Enters the D4/EJL session over the printer interface and reads the full
+   EEPROM (`0x0000..=0x07FF`, 2048 bytes) twice.
+3. Compares both reads byte by byte; if they differ, it aborts without saving
+   anything.
+4. Creates a new file (never overwrites) in the given directory or, by default,
+   `%LOCALAPPDATA%\Oxidink\backups` (Windows), `$XDG_DATA_HOME/oxidink/backups`,
+   or `~/.local/share/oxidink/backups`.
+5. Reads the file back from disk and checks its bytes and CRC-32 before
+   printing the path, range, and summary.
+
+The human-readable output shows (illustrative example; CRC and path are
+illustrative):
+
+```text
+Copia de seguridad de la EEPROM completada y verificada.
+Modelo     : EPSON L3210 Series
+Puerto     : usb:001:004
+Rango      : 0x0000..=0x07ff (2048 bytes)
+CRC-32     : 0x1234abcd
+Archivo    : C:\Users\...\Oxidink\backups\oxidink-eeprom-epson-l3210-series-....bin
+No se escribió nada en la impresora.
+```
+
+With `--json` it prints an object with `model`, `port`, `start`, `end`,
+`length`, `checksum` (hex string), and `path`. If several Epson printers are
+connected, pass `--port`; with a single printer it can be omitted.
+
+## What `oxidink reset` does
+
+`oxidink reset [--port PORT] [--dir DIR] [--json]` resets the waste ink counter
+of an Epson L3210 Series. The flow is always the same and has no option to skip
+any check:
+
+1. Creates a new verified backup (same as `backup`). If it fails, it aborts.
+2. Prepares the reset plan without writing: validates the backup, checks that
+   the printer's current counter values match it, and computes which bytes
+   differ from the target.
+3. Shows model, port, operation, backup path and CRC-32, pending changes, and
+   risks, then asks you to type exactly `RESETEAR`. Any other answer or end of
+   input (Ctrl+Z/Ctrl+D) cancels without writing.
+4. Re-validates the plan against the backup and current EEPROM, writes **only**
+   bytes whose value differs from the target, reads all addresses back, and
+   verifies the result. If the write or verification fails, it restores the
+   previous values and verifies the restore; if the restore also fails, the
+   error includes the backup path for manual restoration.
+
+With `--json`, the confirmation prompt goes to `stderr` and the JSON result to
+`stdout` (with `"cancelled": true` if not confirmed). There is no `--yes`,
+`--force`, or similar option.
+
+**Warning:** the reset only sets the counter to zero; it does not empty or
+replace the waste ink pads. Use at your own risk; see
+[`docs/SAFETY.md`](docs/SAFETY.md) (in Spanish).
 
 ## Desktop application (no commands)
 
@@ -95,18 +176,26 @@ commands needed:
 - It searches automatically for Epson printers connected over USB when opened
   and reads their basic status (no error, selected, and paper present).
 - It shows one card per printer with the model, manufacturer, port, USB ID, and
-  basic port status; if a read fails, it explains why and gives a
-  platform-specific hint.
+  basic port status; if a read fails, it explains why.
 - The displayed status is the standard USB port status: it does not include ink
   levels, counters, or detailed Epson errors.
 - The **Volver a buscar** ("Search again") button repeats detection and status
   reading after you plug in or turn on the printer.
 - The full IEEE 1284 identification string can be expanded inside each card.
-- It clearly states that Phase 1 is read-only and that resetting counters (in
-  future phases) does not empty the waste ink pads.
-
-Detection and status reading run in the background so the window stays
-responsive while the USB bus is queried.
+- **Crear copia de seguridad** ("Create backup") saves a verified EEPROM backup
+  (two reads, new file read back, CRC-32) and shows its path in a result card.
+  It writes nothing to the printer.
+- **Resetear contador...** ("Reset counter...") first creates the verified
+  backup, prepares the plan without writing, and opens a confirmation dialog
+  with model, port, operation, backup path and CRC-32, pending changes, and
+  risks. The confirmation field starts empty; the **Escribir y verificar
+  reseteo** button is only enabled when you type exactly `RESETEAR`. **Cancelar
+  sin escribir** closes the dialog without touching the printer. After
+  confirmation, the result shows the writes and post-write verification.
+- Operations run in the background so the window stays responsive while USB is
+  queried, and they are mutually locked to avoid concurrent EEPROM access.
+- It clearly states that the reset only sets the counter to zero and does not
+  empty or replace the waste ink pads.
 
 ## Requirements
 
@@ -135,6 +224,8 @@ cargo run -p oxidink-cli -- detect
 cargo run -p oxidink-cli -- detect --json
 cargo run -p oxidink-cli -- status
 cargo run -p oxidink-cli -- status --json
+cargo run -p oxidink-cli -- backup
+cargo run -p oxidink-cli -- reset
 ```
 
 The binary is written to `target/release/oxidink` (`oxidink.exe` on Windows).
@@ -150,14 +241,23 @@ oxidink detect
 ```text
 oxidink detect [--json]
 oxidink status [--json]
+oxidink backup [--port PORT] [--dir DIR] [--json]
+oxidink reset [--port PORT] [--dir DIR] [--json]
 ```
 
 | Option | Description |
 | --- | --- |
-| `--json` | Prints the result as a JSON array. |
+| `--json` | Prints the result as JSON (`stderr` is used for the `reset` confirmation). |
+| `--port PORT` | Selects the printer by USB port when several are detected. |
+| `--dir DIR` | Directory where the backup is saved (`backup` and `reset`). |
 
-Exit codes: `0` when the operation completes (even if no printers are found) and
-`1` if USB enumeration fails or the output cannot be written.
+`reset` has no option to skip or automate confirmation: it always asks you to
+type `RESETEAR` on standard input.
+
+Exit codes: `0` when the operation completes (including a cancelled reset or no
+printers found) and `1` if detection, the operation, verification, or output
+fails. A write or verification failure after confirmation returns `1` even when
+rollback succeeded; the message states the result.
 
 ### Expected output with an Epson L220
 
@@ -249,13 +349,15 @@ version adds `raw_status`, `selected`, `not_error`, `paper_empty`, and `error`
 
 ### Windows
 
-On Windows, Oxidink reads the IEEE 1284 identification and the basic status
-through the `usbprint` driver that Windows installs with the printer, using the
-read-only `IOCTL_USBPRINT_GET_1284_ID` and `IOCTL_USBPRINT_GET_LPT_STATUS`
-IOCTLs. Nothing needs to be installed, the Epson driver is not replaced, and
-normal printing is not affected. The printer must be installed in Windows (with
-its USB Monitor port); if it is not, or the native read fails, Oxidink tries the
-generic USB route with `nusb`/WinUSB.
+On Windows, Oxidink uses the `usbprint` driver installed with the printer: for
+IEEE 1284 identification and basic status it uses the read-only
+`IOCTL_USBPRINT_GET_1284_ID` and `IOCTL_USBPRINT_GET_LPT_STATUS` IOCTLs, and for
+Phase 2 backup and reset it opens the port's `usbprint` path and speaks D4/EJL
+(including EEPROM writes when the user confirms). Nothing needs to be installed,
+the Epson driver is not replaced, and normal printing is not affected. The
+printer must be installed in Windows (with its USB Monitor port); if it is not,
+or the native read fails, Oxidink tries the generic USB route with
+`nusb`/WinUSB.
 
 Only if both routes fail and the error reports missing access or WinUSB, you can
 install the WinUSB driver with [Zadig](https://zadig.akeo.ie/) for the printer
@@ -281,15 +383,18 @@ Unplug and reconnect the printer. The rule uses `GROUP="plugdev"` and
 -aG plugdev "$USER"` and log in again) or have an active local session with
 systemd-logind. If your distribution uses a different group, adjust the rule.
 
-`detect`, `status`, and `oxidink-gui` temporarily claim the printer interface:
-if a print job is running, wait for it to finish or pause the queue.
+`detect`, `status`, `backup`, `reset`, and `oxidink-gui` temporarily claim the
+printer interface: if a print job is running, wait for it to finish or pause the
+queue. On Windows, the `usbprint` route does not claim the interface; close
+Epson Status Monitor and any application using the printer before running
+`backup` or `reset`.
 
 ### macOS
 
-`nusb` uses IOKit and normally needs no special permissions. If the printing
-driver has claimed the interface, `detect`, `status`, or `oxidink-gui` may show
-an error: close printing applications or temporarily remove the printer in
-*System Settings > Printers & Scanners* and try again.
+`detect`, `status`, `backup`, `reset`, and `oxidink-gui` use the USB transport
+temporarily: if the printing driver has claimed the interface, they may show an
+error; close printing applications or temporarily remove the printer in *System
+Settings > Printers & Scanners* and try again.
 
 ## Tests and quality
 
@@ -307,23 +412,34 @@ Linux, Windows, and macOS.
 
 | Crate | Description |
 | --- | --- |
-| `crates/core` | Shared types, errors, `PrinterBackend` trait, and IEEE 1284 parser. |
-| `crates/transport` | `Transport` trait, `UsbTransport` (read-only), and `MockTransport`. |
-| `crates/usbprint` | Native Windows IEEE 1284 identification and port status read (read-only `usbprint` IOCTL). |
-| `crates/backend-epson` | Epson backend: `detect` and standard `read_status` over the transport; `backup_eeprom` and `reset_waste_counter` return `Unsupported`. |
-| `crates/models` | TOML model database with serde; L3210 USB `04b8:1188` verified and L220/L5590 pending verification. |
-| `crates/cli` | `oxidink` binary with `detect [--json]` and `status [--json]`. |
-| `crates/gui` | `oxidink-gui` desktop application built with egui/eframe: detection, basic status, and read-only. |
+| `crates/core` | Shared types, errors, `PrinterBackend` trait, explicit confirmation, and IEEE 1284 parser. |
+| `crates/transport` | `Transport` trait, `UsbTransport` (IEEE 1284/status and D4/EJL EEPROM), and `MockTransport` with simulated EEPROM. |
+| `crates/usbprint` | Native Windows `usbprint` access: identification/status reads and D4 transport for EEPROM reads/writes. |
+| `crates/backend-epson` | Epson backend: `detect`, `read_status`, verified `backup_eeprom`, `prepare_waste_reset`, and `reset_waste_counter` with verification and rollback. |
+| `crates/models` | TOML model database: L3210 with USB `04b8:1188` and read-verified EEPROM/reset data; L220/L5590 pending. |
+| `crates/cli` | `oxidink` binary with `detect`, `status`, `backup`, and `reset`. |
+| `crates/gui` | `oxidink-gui` desktop application built with egui/eframe: detection, status, backup, and reset with explicit confirmation. |
 
-## Safety and future phases
+## Phase 2 safety
 
-Phase 1 is strictly read-only. `read_status` is implemented in the Epson backend
-using the standard `GET_PORT_STATUS` request (or the equivalent read-only IOCTL
-on Windows). Any future write (EEPROM backup, counter reset, etc.) must follow
-the rules in [`docs/SAFETY.md`](docs/SAFETY.md): prior EEPROM backup, explicit
-user confirmation, and post-write verification. The `backup_eeprom` and
-`reset_waste_counter` operations already exist in the `PrinterBackend` trait,
-but they return `CoreError::Unsupported`.
+Phase 2 implements the rules in [`docs/SAFETY.md`](docs/SAFETY.md):
+
+- Backup reads the full EEPROM twice, requires matching reads, creates a new
+  file, reads it back, and checks bytes and CRC-32. If anything fails, no backup
+  is left behind and the operation does not continue.
+- Reset requires that verified backup, validates that the current EEPROM matches
+  it, shows model, port, operation, changes, and risks, and asks for explicit
+  confirmation by typing `RESETEAR`. There is no auto-confirmation and no option
+  to skip it.
+- Only bytes that differ from the target are written. All addresses are then
+  read back; if the write or verification fails, previous values are restored
+  and the restore is verified.
+- Resetting only sets the counter to zero; it **does not** empty or replace the
+  waste ink pads.
+
+The Epson L3210 Series counter addresses, target values, and write key come from
+reinkpy-fix (AGPL-3.0-or-later) with explicit permission, and are documented in
+`crates/models/data/models.toml` and `NOTICE`.
 
 ## License and credits
 
@@ -332,8 +448,9 @@ Oxidink is distributed under **AGPL-3.0-or-later**. See [`LICENSE`](LICENSE) and
 
 Oxidink is a work based on [reinkpy](https://codeberg.org/atufi/reinkpy) by
 Daniel Gerber and contributors, modified for Oxidink. `NOTICE` also credits
-other reference projects (reinkpy-fix, ReInk, and epson-printer-snmp). Oxidink
-does not copy the model database, memory addresses, or write keys from those
-projects; the L220 and L5590 entries are pending hardware verification, and for
-the L3210 only its USB ID (`04b8:1188`) has been verified with hardware, with
-no counter addresses.
+other reference projects (reinkpy-fix, ReInk, and epson-printer-snmp). With
+explicit permission, Oxidink reuses and verifies against hardware model data
+from reinkpy-fix for the Epson L3210 Series (counter addresses, reset values
+`0x5E`/`0x00`, and write key), keeping its AGPL-3.0-or-later license and
+attribution; the rest of the model database and the L220/L5590 data are pending
+hardware verification.

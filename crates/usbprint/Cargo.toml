@@ -3,7 +3,7 @@
 
 [package]
 name = "oxidink-usbprint"
-description = "Lectura de la identificación IEEE 1284 con el driver usbprint de Windows"
+description = "Acceso nativo Windows al driver usbprint: identificación IEEE 1284, estado y transporte D4 para la EEPROM"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

@@ -3,7 +3,7 @@
 
 [package]
 name = "oxidink-backend-epson"
-description = "Read-only Epson backend for Oxidink"
+description = "Epson backend for Oxidink (USB detection, status, EEPROM backup, and waste counter reset)"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

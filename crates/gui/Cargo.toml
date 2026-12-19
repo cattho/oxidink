@@ -3,7 +3,7 @@
 
 [package]
 name = "oxidink-gui"
-description = "Desktop GUI for Oxidink (read-only Phase 1)"
+description = "Desktop GUI for Oxidink (USB detection, EEPROM backup, and waste counter reset)"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
