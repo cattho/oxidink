@@ -7,10 +7,10 @@
 //! Interfaz gráfica de Oxidink (Fase 1: solo lectura).
 //!
 //! La aplicación arranca y busca impresoras Epson por USB sin pedir comandos
-//! al usuario. Solo realiza la detección de solo lectura de la Fase 1: enumerar
-//! dispositivos con Vendor ID `0x04b8` y leer su cadena IEEE 1284 mediante la
-//! petición estándar USB Printer Class `GET_DEVICE_ID`. No escribe en la
-//! impresora ni en su EEPROM.
+//! al usuario. Solo realiza operaciones de solo lectura de la Fase 1: enumerar
+//! dispositivos con Vendor ID `0x04b8`, leer su cadena IEEE 1284 y consultar el
+//! estado básico del puerto USB (`GET_PORT_STATUS` o el IOCTL equivalente de
+//! `usbprint` en Windows). No escribe en la impresora ni en su EEPROM.
 
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::thread;
@@ -18,7 +18,7 @@ use std::time::Duration;
 
 use eframe::egui::{self, Color32, CornerRadius, FontId, Frame, Layout, RichText, Stroke, Vec2};
 use oxidink_backend_epson::EpsonBackend;
-use oxidink_core::{DetectedPrinter, PrinterBackend};
+use oxidink_core::{DetectedPrinter, PrinterBackend, PrinterStatus};
 use oxidink_transport::{Transport, UsbTransport};
 
 /// Azul principal de la interfaz.
@@ -44,15 +44,62 @@ const ERROR_BG: Color32 = Color32::from_rgb(253, 237, 237);
 /// Borde de las tarjetas de error.
 const ERROR_BORDER: Color32 = Color32::from_rgb(240, 198, 198);
 
-/// Resultado de una búsqueda de impresoras, con el error ya convertido a texto
-/// para mostrarlo en la interfaz.
-type ScanResult = Result<Vec<DetectedPrinter>, String>;
+/// Impresora detectada junto con el resultado de su lectura de estado.
+#[derive(Debug, Clone)]
+struct PrinterEntry {
+    printer: DetectedPrinter,
+    status: Result<PrinterStatus, String>,
+}
 
-/// Ejecuta la detección de impresoras con el transporte indicado.
-fn detect_with<T: Transport>(transport: T) -> ScanResult {
-    EpsonBackend::new(transport)
-        .detect()
-        .map_err(|error| error.to_string())
+/// Resultado de una búsqueda de impresoras, con el estado ya leído y los
+/// errores convertidos a texto para mostrarlos en la interfaz.
+type ScanResult = Result<Vec<PrinterEntry>, String>;
+
+/// Ejecuta la detección de impresoras y la lectura del estado básico con el
+/// transporte indicado. Ambas operaciones son de solo lectura.
+fn scan_with<T: Transport>(transport: T) -> ScanResult {
+    let backend = EpsonBackend::new(transport);
+    let printers = backend.detect().map_err(|error| error.to_string())?;
+
+    Ok(printers
+        .into_iter()
+        .map(|printer| {
+            let status = backend
+                .read_status(&printer)
+                .map_err(|error| error.to_string());
+            PrinterEntry { printer, status }
+        })
+        .collect())
+}
+
+/// Describe el estado básico con texto legible para personas.
+fn describe_status(status: &PrinterStatus) -> String {
+    let mut issues = Vec::new();
+    if status.paper_empty {
+        issues.push("Sin papel");
+    }
+    if !status.not_error {
+        issues.push("Error");
+    }
+    if !status.selected {
+        issues.push("No seleccionada");
+    }
+    if issues.is_empty() {
+        "En línea, sin errores".to_owned()
+    } else {
+        issues.join(", ")
+    }
+}
+
+/// Texto y color para mostrar el resultado de la lectura de estado.
+fn status_text(status: &Result<PrinterStatus, String>) -> (String, Color32) {
+    match status {
+        Ok(status) => (
+            format!("{} (0x{:02x})", describe_status(status), status.raw),
+            if status.is_ok() { SUCCESS } else { ERROR },
+        ),
+        Err(error) => (format!("No disponible: {error}"), ERROR),
+    }
 }
 
 /// Formatea un Vendor ID y un Product ID como `04b8:0001`.
@@ -111,7 +158,7 @@ fn app_icon() -> egui::IconData {
 
 /// Aplicación gráfica de Oxidink.
 pub struct OxidinkApp {
-    printers: Vec<DetectedPrinter>,
+    printers: Vec<PrinterEntry>,
     scan_error: Option<String>,
     scan: Option<Receiver<ScanResult>>,
     has_scanned: bool,
@@ -156,7 +203,7 @@ impl OxidinkApp {
     fn start_scan(&mut self) {
         let (sender, receiver) = mpsc::channel();
         thread::spawn(move || {
-            let result = detect_with(UsbTransport::new());
+            let result = scan_with(UsbTransport::new());
             let _ = sender.send(result);
         });
         self.scan = Some(receiver);
@@ -282,11 +329,11 @@ impl OxidinkApp {
                         {
                             empty_state(ui);
                         } else {
-                            for (index, printer) in self.printers.iter().enumerate() {
+                            for (index, entry) in self.printers.iter().enumerate() {
                                 if index > 0 {
                                     ui.add_space(12.0);
                                 }
-                                printer_card(ui, index, printer);
+                                printer_card(ui, index, entry);
                             }
                         }
 
@@ -458,7 +505,8 @@ fn search_error_card(ui: &mut egui::Ui, error: &str) {
         });
 }
 
-fn printer_card(ui: &mut egui::Ui, index: usize, printer: &DetectedPrinter) {
+fn printer_card(ui: &mut egui::Ui, index: usize, entry: &PrinterEntry) {
+    let printer = &entry.printer;
     card(ui, |ui| {
         ui.horizontal(|ui| {
             ui.label(
@@ -494,6 +542,14 @@ fn printer_card(ui: &mut egui::Ui, index: usize, printer: &DetectedPrinter) {
                     ui,
                     "ID USB",
                     &usb_id_label(printer.vendor_id, printer.product_id),
+                );
+                ui.end_row();
+                let (status_label, status_color) = status_text(&entry.status);
+                ui.label(RichText::new("Estado").size(13.0).color(MUTED));
+                ui.add(
+                    egui::Label::new(RichText::new(status_label).size(14.0).color(status_color))
+                        .wrap()
+                        .selectable(true),
                 );
                 ui.end_row();
             });
@@ -559,7 +615,7 @@ fn coming_soon(ui: &mut egui::Ui) {
             ui.add(
                 egui::Label::new(
                     RichText::new(
-                        "Lectura de estado, copia de seguridad de la EEPROM y mantenimiento del contador de tinta residual. Toda escritura futura exigirá copia de seguridad previa, confirmación explícita y verificación posterior.",
+                        "El estado mostrado es el estado básico estándar del puerto USB: no incluye niveles de tinta, contador de tinta residual ni errores detallados de Epson. Esos datos, la copia de seguridad de la EEPROM y el mantenimiento del contador llegarán en fases futuras. Toda escritura futura exigirá copia de seguridad previa, confirmación explícita y verificación posterior.",
                     )
                     .size(12.5)
                     .color(MUTED),
@@ -585,34 +641,67 @@ mod tests {
     }
 
     #[test]
-    fn detects_epson_printers_with_mock_transport() {
+    fn scans_epson_printers_with_status_using_mock_transport() {
         let other = UsbDeviceInfo::new("usb:001:002", 0x046d, 0xc52b);
         let transport = MockTransport::new()
             .with_ieee1284(other, "MFG:Logitech;MDL:Unifying Receiver;")
             .with_ieee1284(epson_info("usb:001:004"), L220_ID);
 
-        let printers = detect_with(transport).expect("la detección debe funcionar");
+        let entries = scan_with(transport).expect("el escaneo debe funcionar");
 
-        assert_eq!(printers.len(), 1);
-        assert_eq!(printers[0].model.as_deref(), Some("EPSON L220 Series"));
-        assert_eq!(printers[0].port, "usb:001:004");
-        assert_eq!(printers[0].error, None);
+        assert_eq!(entries.len(), 1);
+        let entry = &entries[0];
+        assert_eq!(entry.printer.model.as_deref(), Some("EPSON L220 Series"));
+        assert_eq!(entry.printer.port, "usb:001:004");
+        assert_eq!(entry.printer.error, None);
+        assert_eq!(entry.status, Ok(PrinterStatus::from_raw(0x18)));
+    }
+
+    #[test]
+    fn keeps_status_error_for_a_detected_printer() {
+        let transport = MockTransport::new()
+            .with_status_error(epson_info("usb:001:004"), "estado no disponible");
+
+        let entries = scan_with(transport).expect("el escaneo debe funcionar");
+
+        assert_eq!(entries.len(), 1);
+        assert!(
+            entries[0]
+                .status
+                .as_ref()
+                .is_err_and(|error| error.contains("estado no disponible"))
+        );
     }
 
     #[test]
     fn reports_empty_discovery() {
-        let printers = detect_with(MockTransport::new()).expect("la detección debe funcionar");
+        let entries = scan_with(MockTransport::new()).expect("el escaneo debe funcionar");
 
-        assert!(printers.is_empty());
+        assert!(entries.is_empty());
     }
 
     #[test]
     fn reports_discovery_failure_as_text() {
         let transport = MockTransport::new().failing_discover("sin acceso al bus USB");
 
-        let error = detect_with(transport).expect_err("la detección debe fallar");
+        let error = scan_with(transport).expect_err("el escaneo debe fallar");
 
         assert!(error.contains("sin acceso al bus USB"));
+    }
+
+    #[test]
+    fn formats_status_text_and_color() {
+        let (text, color) = status_text(&Ok(PrinterStatus::from_raw(0x18)));
+        assert_eq!(text, "En línea, sin errores (0x18)");
+        assert_eq!(color, SUCCESS);
+
+        let (text, color) = status_text(&Ok(PrinterStatus::from_raw(0x38)));
+        assert_eq!(text, "Sin papel (0x38)");
+        assert_eq!(color, ERROR);
+
+        let (text, color) = status_text(&Err("sin respuesta".to_owned()));
+        assert_eq!(text, "No disponible: sin respuesta");
+        assert_eq!(color, ERROR);
     }
 
     #[test]
