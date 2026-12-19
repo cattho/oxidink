@@ -11,7 +11,9 @@
 //! Fase 1 la base de datos es solo informativa: `oxidink detect` no la usa para
 //! identificar impresoras ni contiene todavía direcciones de contadores.
 //!
-//! Las entradas de L220 y L5590 están pendientes de verificación con hardware.
+//! Los modelos L220 y L5590 están pendientes de verificación con hardware. La
+//! L3210 Series tiene verificado el ID USB `04b8:1188` con hardware real, pero
+//! todavía no tiene direcciones de contadores.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -185,14 +187,14 @@ mod tests {
     const PENDING_SOURCE: &str = "pendiente de verificación con hardware";
 
     #[test]
-    fn builtin_database_loads_with_placeholder_models() {
+    fn builtin_database_loads_with_placeholder_models_and_verified_l3210() {
         let database = ModelDatabase::builtin().expect("la base incluida debe ser válida");
 
         assert_eq!(
             database.schema_version,
             ModelDatabase::SUPPORTED_SCHEMA_VERSION
         );
-        assert_eq!(database.models.len(), 2);
+        assert_eq!(database.models.len(), 3);
 
         for name in ["EPSON L220", "EPSON L5590"] {
             let model = database
@@ -202,12 +204,30 @@ mod tests {
             assert!(model.counters.is_empty());
             assert_eq!(model.source, PENDING_SOURCE);
         }
+
+        let l3210 = database
+            .find_by_name("EPSON L3210 Series")
+            .expect("falta el modelo EPSON L3210 Series");
+        assert_eq!(
+            l3210.usb_ids,
+            [UsbId {
+                vendor_id: 0x04b8,
+                product_id: 0x1188
+            }]
+        );
+        assert!(l3210.counters.is_empty());
+        assert!(l3210.source.contains("verificado con hardware"));
     }
 
     #[test]
-    fn builtin_database_has_no_verified_usb_ids_yet() {
+    fn builtin_database_finds_verified_l3210_usb_id_without_counters() {
         let database = ModelDatabase::builtin().expect("la base incluida debe ser válida");
 
+        let model = database
+            .find_by_usb_id(0x04b8, 0x1188)
+            .expect("debe encontrar la L3210 por su ID USB");
+        assert_eq!(model.name, "EPSON L3210 Series");
+        assert!(model.counters.is_empty());
         assert!(database.find_by_usb_id(0x04b8, 0x0000).is_none());
     }
 

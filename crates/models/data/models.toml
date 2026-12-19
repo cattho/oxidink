@@ -11,6 +11,9 @@
 # datos de terceros. No rellenes estos campos con valores de otras fuentes sin
 # verificarlos con hardware y comprobar su licencia.
 #
+# La entrada de L3210 solo contiene el ID USB verificado con hardware; todavía
+# no incluye direcciones de contadores.
+#
 # Esquema de una entrada completa (valores ficticios):
 #
 #   [[models]]
@@ -32,3 +35,9 @@ name = "EPSON L5590"
 usb_ids = []
 counters = []
 source = "pendiente de verificación con hardware"
+
+[[models]]
+name = "EPSON L3210 Series"
+usb_ids = [{ vendor_id = 0x04b8, product_id = 0x1188 }]
+counters = []
+source = "verificado con hardware: MDL L3210 Series y USB 04b8:1188, 2026-12-19"
