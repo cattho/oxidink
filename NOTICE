@@ -14,8 +14,13 @@ You should have received a copy of the GNU Affero General Public License along
 with this program. If not, see <https://www.gnu.org/licenses/>.
 
 Oxidink is a work based on reinkpy and has been modified for Oxidink. It ports
-protocol logic and reimplements it in Rust; it does not copy the model database
-or secret write keys from the projects listed below.
+protocol logic and reimplements it in Rust. With the project's explicit
+permission, Oxidink reuses and verifies against hardware some model data from
+reinkpy-fix (see below), maintaining its AGPL-3.0-or-later license and
+attribution: for the Epson L3210 Series, the EEPROM counter addresses, reset
+values and the ASCII write key are taken from reinkpy-fix and documented, with
+their source, in `crates/models/data/models.toml`. The rest of the model
+database is not copied from third-party projects.
 
 Reference projects and credits
 ==============================
@@ -27,10 +32,12 @@ reinkpy (original project)
   Role: main protocol reference for Epson USB (IEEE 1284.4) and SNMP handling.
 
 reinkpy-fix (fork of reinkpy)
-  Author: LeFZdev and contributors
+  Author: LeFZdev and contributors (fork of reinkpy by Daniel Gerber and contributors)
   Source: https://github.com/LeFZdev/reinkpy-fix
   License: AGPL-3.0-or-later
-  Role: reference for the SNMP write fix (not used in the read-only phase).
+  Role: reference for the SNMP write fix and, with explicit permission, source of
+  the Epson L3210 model data (EEPROM counter addresses, reset values and write
+  key) reused and verified with hardware by Oxidink.
 
 ReInk
   Authors: Alexey Osipov, Elena and contributors

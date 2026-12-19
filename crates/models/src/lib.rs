@@ -7,13 +7,15 @@
 //! Base de datos de modelos de Oxidink.
 //!
 //! Los modelos se describen en TOML (`data/models.toml`) con su nombre, sus
-//! IDs USB, las direcciones de sus contadores y la fuente de esos datos. En la
-//! Fase 1 la base de datos es solo informativa: `oxidink detect` no la usa para
-//! identificar impresoras ni contiene todavía direcciones de contadores.
+//! IDs USB, la especificación de su EEPROM (clave de lectura, clave de
+//! escritura ASCII y rango de direcciones), los bytes del reseteo de contadores
+//! de tinta residual y la fuente de esos datos.
 //!
-//! Los modelos L220 y L5590 están pendientes de verificación con hardware. La
-//! L3210 Series tiene verificado el ID USB `04b8:1188` con hardware real, pero
-//! todavía no tiene direcciones de contadores.
+//! Solo la `EPSON L3210 Series` tiene datos de EEPROM. Sus direcciones, valores
+//! de reseteo y clave de escritura proceden de `reinkpy-fix`
+//! (AGPL-3.0-or-later, LeFZdev y colaboradores) y se reutilizan con permiso
+//! explícito; la lectura se verifica con hardware real. Los modelos L220 y
+//! L5590 siguen pendientes de verificación y no declaran EEPROM.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -32,7 +34,7 @@ pub struct ModelDatabase {
 
 impl ModelDatabase {
     /// Versión de esquema que entiende esta versión de Oxidink.
-    pub const SUPPORTED_SCHEMA_VERSION: u32 = 1;
+    pub const SUPPORTED_SCHEMA_VERSION: u32 = 2;
 
     /// Parsea y valida una base de datos TOML.
     ///
@@ -40,7 +42,8 @@ impl ModelDatabase {
     ///
     /// Devuelve [`ModelError::Parse`] si el TOML no tiene la estructura
     /// esperada y [`ModelError::Invalid`] si el contenido no supera la
-    /// validación (versión de esquema, nombres duplicados, etc.).
+    /// validación (versión de esquema, nombres duplicados, especificaciones de
+    /// EEPROM incongruentes, etc.).
     pub fn parse(toml_text: &str) -> Result<Self, ModelError> {
         let database: Self = toml::from_str(toml_text)?;
         database.validate()?;
@@ -62,8 +65,8 @@ impl ModelDatabase {
     /// # Errors
     ///
     /// Devuelve [`ModelError::Invalid`] si la versión del esquema no es la
-    /// esperada, si hay modelos o IDs USB duplicados, o si algún modelo carece
-    /// de nombre, fuente o datos completos en sus contadores.
+    /// esperada, si hay modelos o IDs USB duplicados, o si alguna
+    /// especificación de EEPROM o de reseteo es incongruente.
     pub fn validate(&self) -> Result<(), ModelError> {
         if self.schema_version != Self::SUPPORTED_SCHEMA_VERSION {
             return Err(ModelError::Invalid(format!(
@@ -100,13 +103,7 @@ impl ModelDatabase {
                 }
             }
 
-            for counter in &model.counters {
-                if counter.name.trim().is_empty() || counter.address.trim().is_empty() {
-                    return Err(ModelError::Invalid(format!(
-                        "contador sin nombre o sin dirección en {name}"
-                    )));
-                }
-            }
+            model.validate_eeprom(name)?;
         }
 
         Ok(())
@@ -134,16 +131,90 @@ impl ModelDatabase {
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct PrinterModel {
-    /// Nombre del modelo, por ejemplo `EPSON L220`.
+    /// Nombre del modelo, por ejemplo `EPSON L3210 Series`.
     pub name: String,
     /// Identificadores USB (VID/PID) verificados para este modelo.
     #[serde(default)]
     pub usb_ids: Vec<UsbId>,
-    /// Direcciones de los contadores en la EEPROM.
+    /// Especificación de la EEPROM, solo si está verificada con hardware.
     #[serde(default)]
-    pub counters: Vec<CounterAddress>,
-    /// Origen de los datos: verificación con hardware, documentación, etc.
+    pub eeprom: Option<EepromSpec>,
+    /// Bytes que escribe el reseteo de contadores de tinta residual.
+    #[serde(default)]
+    pub waste_reset: Option<WasteResetSpec>,
+    /// Origen de los datos: verificación con hardware, permiso, etc.
     pub source: String,
+}
+
+impl PrinterModel {
+    /// Valida la especificación de EEPROM y el reseteo del modelo.
+    fn validate_eeprom(&self, name: &str) -> Result<(), ModelError> {
+        let Some(eeprom) = &self.eeprom else {
+            if self.waste_reset.is_some() {
+                return Err(ModelError::Invalid(format!(
+                    "el modelo {name} define waste_reset pero no define eeprom"
+                )));
+            }
+            return Ok(());
+        };
+
+        if eeprom.read_len != EepromSpec::ADDRESS_LEN || eeprom.write_len != EepromSpec::ADDRESS_LEN
+        {
+            return Err(ModelError::Invalid(format!(
+                "el modelo {name} debe usar direcciones de EEPROM de {} bytes (read_len y write_len)",
+                EepromSpec::ADDRESS_LEN
+            )));
+        }
+        if eeprom.mem_low > eeprom.mem_high {
+            return Err(ModelError::Invalid(format!(
+                "el modelo {name} tiene mem_low ({:#06x}) mayor que mem_high ({:#06x})",
+                eeprom.mem_low, eeprom.mem_high
+            )));
+        }
+        if eeprom.write_key.len() != EepromSpec::WRITE_KEY_LEN
+            || !eeprom.write_key.bytes().all(|byte| byte.is_ascii_graphic())
+        {
+            return Err(ModelError::Invalid(format!(
+                "el modelo {name} debe tener una clave de escritura ASCII imprimible de {} bytes",
+                EepromSpec::WRITE_KEY_LEN
+            )));
+        }
+
+        if let Some(reset) = &self.waste_reset {
+            if reset.description.trim().is_empty() {
+                return Err(ModelError::Invalid(format!(
+                    "el reseteo del modelo {name} no tiene descripción"
+                )));
+            }
+            if reset.addresses.is_empty() {
+                return Err(ModelError::Invalid(format!(
+                    "el reseteo del modelo {name} no indica direcciones"
+                )));
+            }
+            if reset.addresses.len() != reset.values.len() {
+                return Err(ModelError::Invalid(format!(
+                    "el reseteo del modelo {name} tiene {} direcciones y {} valores",
+                    reset.addresses.len(),
+                    reset.values.len()
+                )));
+            }
+            let mut seen = BTreeSet::new();
+            for &address in &reset.addresses {
+                if !eeprom.contains(address) {
+                    return Err(ModelError::Invalid(format!(
+                        "el reseteo del modelo {name} usa la dirección {address:#06x}, fuera de la EEPROM"
+                    )));
+                }
+                if !seen.insert(address) {
+                    return Err(ModelError::Invalid(format!(
+                        "el reseteo del modelo {name} repite la dirección {address:#06x}"
+                    )));
+                }
+            }
+        }
+
+        Ok(())
+    }
 }
 
 /// Identificador USB de un modelo.
@@ -156,17 +227,70 @@ pub struct UsbId {
     pub product_id: u16,
 }
 
-/// Dirección de un contador dentro de la EEPROM.
-///
-/// La dirección se guarda como texto para no fijar un formato de direcciones
-/// antes de verificarlo con hardware.
+/// Especificación de acceso a la EEPROM de un modelo verificado.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-pub struct CounterAddress {
-    /// Nombre del contador, por ejemplo `waste_ink`.
-    pub name: String,
-    /// Dirección del contador en la EEPROM.
-    pub address: String,
+pub struct EepromSpec {
+    /// Clave de lectura de 16 bits (`rkey` en reinkpy).
+    pub rkey: u16,
+    /// Clave de escritura ASCII de 8 bytes (`wkey` en reinkpy).
+    pub write_key: String,
+    /// Longitud en bytes de las direcciones de lectura. Oxidink solo admite 2.
+    pub read_len: u8,
+    /// Longitud en bytes de las direcciones de escritura. Oxidink solo admite 2.
+    pub write_len: u8,
+    /// Primera dirección legible de la EEPROM.
+    #[serde(default)]
+    pub mem_low: u16,
+    /// Última dirección legible de la EEPROM (inclusive).
+    pub mem_high: u16,
+}
+
+impl EepromSpec {
+    /// Longitud de dirección que entiende el protocolo implementado.
+    pub const ADDRESS_LEN: u8 = 2;
+    /// Longitud de la clave de escritura ASCII.
+    pub const WRITE_KEY_LEN: usize = 8;
+
+    /// Número de bytes de la EEPROM desde `mem_low` hasta `mem_high`.
+    #[must_use]
+    pub fn memory_size(&self) -> u32 {
+        u32::from(self.mem_high) - u32::from(self.mem_low) + 1
+    }
+
+    /// Indica si la dirección está dentro del rango legible de la EEPROM.
+    #[must_use]
+    pub const fn contains(&self, address: u16) -> bool {
+        address >= self.mem_low && address <= self.mem_high
+    }
+
+    /// Bytes ASCII de la clave de escritura.
+    #[must_use]
+    pub fn write_key_bytes(&self) -> &[u8] {
+        self.write_key.as_bytes()
+    }
+}
+
+/// Bytes que escribe el reseteo de contadores de un modelo verificado.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct WasteResetSpec {
+    /// Descripción legible de la operación.
+    pub description: String,
+    /// Direcciones de la EEPROM que se comprueban y, si difieren, se escriben.
+    pub addresses: Vec<u16>,
+    /// Valores objetivo, uno por cada dirección.
+    pub values: Vec<u8>,
+}
+
+impl WasteResetSpec {
+    /// Itera por pares `(dirección, valor objetivo)` en el orden declarado.
+    pub fn entries(&self) -> impl Iterator<Item = (u16, u8)> + '_ {
+        self.addresses
+            .iter()
+            .copied()
+            .zip(self.values.iter().copied())
+    }
 }
 
 /// Error al cargar o validar la base de datos de modelos.
@@ -187,7 +311,7 @@ mod tests {
     const PENDING_SOURCE: &str = "pendiente de verificación con hardware";
 
     #[test]
-    fn builtin_database_loads_with_placeholder_models_and_verified_l3210() {
+    fn builtin_database_loads_pending_models_and_verified_l3210() {
         let database = ModelDatabase::builtin().expect("la base incluida debe ser válida");
 
         assert_eq!(
@@ -201,7 +325,8 @@ mod tests {
                 .find_by_name(name)
                 .unwrap_or_else(|| panic!("falta el modelo {name}"));
             assert!(model.usb_ids.is_empty());
-            assert!(model.counters.is_empty());
+            assert!(model.eeprom.is_none());
+            assert!(model.waste_reset.is_none());
             assert_eq!(model.source, PENDING_SOURCE);
         }
 
@@ -215,26 +340,54 @@ mod tests {
                 product_id: 0x1188
             }]
         );
-        assert!(l3210.counters.is_empty());
-        assert!(l3210.source.contains("verificado con hardware"));
+        assert!(l3210.source.contains("reinkpy-fix"));
+        assert!(l3210.source.contains("permiso explícito"));
+
+        let eeprom = l3210.eeprom.as_ref().expect("la L3210 debe tener EEPROM");
+        assert_eq!(eeprom.rkey, 0x364a);
+        assert_eq!(eeprom.write_key, "Nbsjcbzb");
+        assert_eq!(eeprom.read_len, 2);
+        assert_eq!(eeprom.write_len, 2);
+        assert_eq!(eeprom.mem_low, 0x0000);
+        assert_eq!(eeprom.mem_high, 0x07ff);
+        assert_eq!(eeprom.memory_size(), 2048);
+        assert!(eeprom.contains(0x0000));
+        assert!(eeprom.contains(0x07ff));
+        assert!(!eeprom.contains(0x0800));
+
+        let reset = l3210
+            .waste_reset
+            .as_ref()
+            .expect("la L3210 debe tener reseteo");
+        assert_eq!(reset.addresses.len(), 14);
+        assert_eq!(reset.values.len(), 14);
+        let entries: Vec<(u16, u8)> = reset.entries().collect();
+        assert!(entries.contains(&(0x001c, 0x00)));
+        assert!(entries.contains(&(0x002f, 0x00)));
+        assert!(entries.contains(&(0x0030, 0x00)));
+        assert!(entries.contains(&(0x0034, 0x00)));
+        assert!(entries.contains(&(0x0036, 0x5e)));
+        assert!(entries.contains(&(0x00fc, 0x00)));
+        assert!(entries.contains(&(0x00fe, 0x00)));
+        assert!(entries.contains(&(0x00ff, 0x5e)));
+        assert_eq!(entries.len(), 14);
     }
 
     #[test]
-    fn builtin_database_finds_verified_l3210_usb_id_without_counters() {
+    fn builtin_database_finds_verified_l3210_by_usb_id() {
         let database = ModelDatabase::builtin().expect("la base incluida debe ser válida");
 
         let model = database
             .find_by_usb_id(0x04b8, 0x1188)
             .expect("debe encontrar la L3210 por su ID USB");
         assert_eq!(model.name, "EPSON L3210 Series");
-        assert!(model.counters.is_empty());
         assert!(database.find_by_usb_id(0x04b8, 0x0000).is_none());
     }
 
     #[test]
     fn parses_populated_model_and_looks_it_up() {
         let toml_text = r#"
-schema_version = 1
+schema_version = 2
 
 [[models]]
 name = "Fabricante Modelo"
@@ -243,16 +396,24 @@ usb_ids = [
     { vendor_id = 0x0001, product_id = 0x0002 },
     { vendor_id = 0x0001, product_id = 0x0003 },
 ]
-counters = [
-    { name = "waste_ink", address = "0x0000" },
-    { name = "pages", address = "0x0004" },
-]
+
+[models.eeprom]
+rkey = 0x1234
+write_key = "AbCdEf12"
+read_len = 2
+write_len = 2
+mem_low = 0x0010
+mem_high = 0x001F
+
+[models.waste_reset]
+description = "contador ficticio"
+addresses = [0x001C]
+values = [0x5E]
 
 [[models]]
 name = "Otro Modelo"
 source = "prueba ficticia"
 usb_ids = []
-counters = []
 "#;
 
         let database = ModelDatabase::parse(toml_text).expect("debe parsear");
@@ -274,19 +435,12 @@ counters = []
                 },
             ]
         );
-        assert_eq!(
-            model.counters,
-            [
-                CounterAddress {
-                    name: "waste_ink".to_owned(),
-                    address: "0x0000".to_owned()
-                },
-                CounterAddress {
-                    name: "pages".to_owned(),
-                    address: "0x0004".to_owned()
-                },
-            ]
-        );
+        let eeprom = model.eeprom.as_ref().expect("debe tener EEPROM");
+        assert_eq!(eeprom.rkey, 0x1234);
+        assert_eq!(eeprom.write_key_bytes(), b"AbCdEf12");
+        assert_eq!(eeprom.memory_size(), 16);
+        let reset = model.waste_reset.as_ref().expect("debe tener reseteo");
+        assert_eq!(reset.entries().collect::<Vec<_>>(), [(0x001c, 0x5e)]);
         assert_eq!(
             database
                 .find_by_name("Otro Modelo")
@@ -309,7 +463,7 @@ counters = []
     #[test]
     fn rejects_unknown_fields() {
         let toml_text = r#"
-schema_version = 1
+schema_version = 2
 
 [[models]]
 name = "Modelo"
@@ -326,7 +480,7 @@ campo_desconocido = true
     #[test]
     fn rejects_missing_required_fields() {
         let without_source = r#"
-schema_version = 1
+schema_version = 2
 
 [[models]]
 name = "Modelo"
@@ -335,23 +489,43 @@ name = "Modelo"
             ModelDatabase::parse(without_source),
             Err(ModelError::Parse(_))
         ));
+
+        let without_rkey = r#"
+schema_version = 2
+
+[[models]]
+name = "Modelo"
+source = "prueba"
+
+[models.eeprom]
+write_key = "AbCdEf12"
+read_len = 2
+write_len = 2
+mem_high = 0x0010
+"#;
+        assert!(matches!(
+            ModelDatabase::parse(without_rkey),
+            Err(ModelError::Parse(_))
+        ));
     }
 
     #[test]
     fn rejects_unsupported_schema_version() {
-        let toml_text = "schema_version = 2\nmodels = []\n";
+        for version in [1, 3] {
+            let toml_text = format!("schema_version = {version}\nmodels = []\n");
 
-        let error = ModelDatabase::parse(toml_text).expect_err("debe fallar");
+            let error = ModelDatabase::parse(&toml_text).expect_err("debe fallar");
 
-        assert!(
-            matches!(error, ModelError::Invalid(message) if message.contains("versión de esquema"))
-        );
+            assert!(
+                matches!(error, ModelError::Invalid(message) if message.contains("versión de esquema"))
+            );
+        }
     }
 
     #[test]
     fn rejects_duplicate_model_names() {
         let toml_text = r#"
-schema_version = 1
+schema_version = 2
 
 [[models]]
 name = "Repetido"
@@ -370,7 +544,7 @@ source = "prueba"
     #[test]
     fn rejects_duplicate_usb_ids_across_models() {
         let toml_text = r#"
-schema_version = 1
+schema_version = 2
 
 [[models]]
 name = "Uno"
@@ -389,9 +563,9 @@ usb_ids = [{ vendor_id = 0x0001, product_id = 0x0002 }]
     }
 
     #[test]
-    fn rejects_empty_name_source_and_counters() {
+    fn rejects_empty_name_source_and_reset_description() {
         let empty_name = r#"
-schema_version = 1
+schema_version = 2
 
 [[models]]
 name = "   "
@@ -403,7 +577,7 @@ source = "prueba"
         ));
 
         let empty_source = r#"
-schema_version = 1
+schema_version = 2
 
 [[models]]
 name = "Modelo"
@@ -414,23 +588,100 @@ source = ""
             Err(ModelError::Invalid(_))
         ));
 
-        let empty_counter_address = r#"
-schema_version = 1
-
+        let base = r#"
 [[models]]
 name = "Modelo"
 source = "prueba"
-counters = [{ name = "waste_ink", address = "" }]
+
+[models.eeprom]
+rkey = 0x1234
+write_key = "AbCdEf12"
+read_len = 2
+write_len = 2
+mem_low = 0
+mem_high = 0x10
+
+[models.waste_reset]
 "#;
-        assert!(matches!(
-            ModelDatabase::parse(empty_counter_address),
-            Err(ModelError::Invalid(_))
-        ));
+        for extra in [
+            "description = \"   \"\naddresses = [0x01]\nvalues = [0x00]\n",
+            "description = \"x\"\naddresses = [0x01]\nvalues = []\n",
+            "description = \"x\"\naddresses = []\nvalues = [0x00]\n",
+            "description = \"x\"\naddresses = [0x01]\nvalues = [0x00, 0x01]\n",
+        ] {
+            let toml_text = format!("schema_version = 2\n{base}{extra}");
+            assert!(
+                matches!(
+                    ModelDatabase::parse(&toml_text),
+                    Err(ModelError::Invalid(_))
+                ),
+                "debía rechazar {extra:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_invalid_eeprom_specs() {
+        let cases = [
+            // Longitud de dirección distinta de 2.
+            "rkey = 0x1234\nwrite_key = \"AbCdEf12\"\nread_len = 1\nwrite_len = 2\nmem_high = 0x10\n",
+            "rkey = 0x1234\nwrite_key = \"AbCdEf12\"\nread_len = 2\nwrite_len = 1\nmem_high = 0x10\n",
+            // mem_low mayor que mem_high.
+            "rkey = 0x1234\nwrite_key = \"AbCdEf12\"\nread_len = 2\nwrite_len = 2\nmem_low = 0x20\nmem_high = 0x10\n",
+            // Clave de escritura demasiado corta o no imprimible.
+            "rkey = 0x1234\nwrite_key = \"short\"\nread_len = 2\nwrite_len = 2\nmem_high = 0x10\n",
+            "rkey = 0x1234\nwrite_key = \"AbCdEf1\\u0000\"\nread_len = 2\nwrite_len = 2\nmem_high = 0x10\n",
+        ];
+
+        for eeprom in cases {
+            let toml_text = format!(
+                "schema_version = 2\n\n[[models]]\nname = \"Modelo\"\nsource = \"prueba\"\n\n[models.eeprom]\n{eeprom}"
+            );
+            let error = ModelDatabase::parse(&toml_text).expect_err("debe fallar");
+            assert!(
+                matches!(error, ModelError::Invalid(_)),
+                "debía rechazar {eeprom:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_invalid_waste_reset_specs() {
+        let cases = [
+            // Sin EEPROM.
+            (
+                "schema_version = 2\n\n[[models]]\nname = \"Modelo\"\nsource = \"prueba\"\n\n[models.waste_reset]\ndescription = \"x\"\naddresses = [0x01]\nvalues = [0x00]\n",
+                "no define eeprom",
+            ),
+            // Dirección fuera de rango.
+            (
+                "schema_version = 2\n\n[[models]]\nname = \"Modelo\"\nsource = \"prueba\"\n\n[models.eeprom]\nrkey = 0x1234\nwrite_key = \"AbCdEf12\"\nread_len = 2\nwrite_len = 2\nmem_low = 0x00\nmem_high = 0x10\n\n[models.waste_reset]\ndescription = \"x\"\naddresses = [0x11]\nvalues = [0x00]\n",
+                "fuera de la EEPROM",
+            ),
+            // Dirección repetida.
+            (
+                "schema_version = 2\n\n[[models]]\nname = \"Modelo\"\nsource = \"prueba\"\n\n[models.eeprom]\nrkey = 0x1234\nwrite_key = \"AbCdEf12\"\nread_len = 2\nwrite_len = 2\nmem_low = 0x00\nmem_high = 0x10\n\n[models.waste_reset]\ndescription = \"x\"\naddresses = [0x01, 0x01]\nvalues = [0x00, 0x00]\n",
+                "repite",
+            ),
+            // Longitudes distintas.
+            (
+                "schema_version = 2\n\n[[models]]\nname = \"Modelo\"\nsource = \"prueba\"\n\n[models.eeprom]\nrkey = 0x1234\nwrite_key = \"AbCdEf12\"\nread_len = 2\nwrite_len = 2\nmem_low = 0x00\nmem_high = 0x10\n\n[models.waste_reset]\ndescription = \"x\"\naddresses = [0x01, 0x02]\nvalues = [0x00]\n",
+                "valores",
+            ),
+        ];
+
+        for (toml_text, expected) in cases {
+            let error = ModelDatabase::parse(toml_text).expect_err("debe fallar");
+            assert!(
+                matches!(&error, ModelError::Invalid(message) if message.contains(expected)),
+                "mensaje inesperado: {error:?}"
+            );
+        }
     }
 
     #[test]
     fn accepts_empty_database() {
-        let database = ModelDatabase::parse("schema_version = 1\nmodels = []\n")
+        let database = ModelDatabase::parse("schema_version = 2\nmodels = []\n")
             .expect("una base vacía es válida");
 
         assert!(database.models.is_empty());

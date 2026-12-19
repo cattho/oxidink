@@ -5,39 +5,97 @@
 #
 # Base de datos de modelos de Oxidink.
 #
-# IMPORTANTE: las entradas de L220 y L5590 son marcadores de posición. No
-# contienen IDs USB ni direcciones de contadores porque todavía no se han
-# verificado con hardware ni se dispone de permiso explícito para reutilizar
-# datos de terceros. No rellenes estos campos con valores de otras fuentes sin
-# verificarlos con hardware y comprobar su licencia.
+# IMPORTANTE: solo se incluyen especificaciones de EEPROM y reseteo para
+# modelos con datos tomados de una fuente con licencia compatible y permiso, y
+# verificados con hardware. Las direcciones, valores de reseteo y la clave de
+# escritura de la EPSON L3210 proceden de reinkpy-fix
+# (https://github.com/LeFZdev/reinkpy-fix, AGPL-3.0-or-later, LeFZdev y
+# colaboradores, fork de reinkpy de Daniel Gerber y colaboradores) y se
+# reutilizan con permiso explícito (véase NOTICE y docs/SAFETY.md).
 #
-# La entrada de L3210 solo contiene el ID USB verificado con hardware; todavía
-# no incluye direcciones de contadores.
+# Las entradas de L220 y L5590 son marcadores de posición sin datos de EEPROM.
+# No rellenes sus campos con datos de otras fuentes sin verificar su licencia,
+# contar con permiso y comprobarlos con hardware.
 #
-# Esquema de una entrada completa (valores ficticios):
+# Esquema v2 de una entrada:
 #
 #   [[models]]
 #   name = "Fabricante Modelo"
-#   source = "verificado con hardware, 2026-01-01"
+#   source = "origen y verificación de los datos"
 #   usb_ids = [{ vendor_id = 0x0000, product_id = 0x0000 }]
-#   counters = [{ name = "waste_ink", address = "0x0000" }]
+#   [models.eeprom]              # opcional; solo modelos con EEPROM verificada
+#   rkey = 0x0000                # clave de lectura de 16 bits
+#   write_key = "12345678"       # clave de escritura ASCII de 8 bytes
+#   read_len = 2                 # bytes de dirección de lectura (debe ser 2)
+#   write_len = 2                # bytes de dirección de escritura (debe ser 2)
+#   mem_low = 0x0000             # primera dirección
+#   mem_high = 0x07FF            # última dirección (inclusive)
+#   [models.waste_reset]         # opcional; requiere models.eeprom
+#   description = "texto"
+#   addresses = [0x0000]         # direcciones únicas dentro de la EEPROM
+#   values = [0x00]              # valores de reseteo, uno por dirección
 
-schema_version = 1
+schema_version = 2
 
 [[models]]
 name = "EPSON L220"
 usb_ids = []
-counters = []
 source = "pendiente de verificación con hardware"
 
 [[models]]
 name = "EPSON L5590"
 usb_ids = []
-counters = []
 source = "pendiente de verificación con hardware"
 
 [[models]]
 name = "EPSON L3210 Series"
 usb_ids = [{ vendor_id = 0x04b8, product_id = 0x1188 }]
-counters = []
-source = "verificado con hardware: MDL L3210 Series y USB 04b8:1188, 2026-12-19"
+source = "ID USB 04b8:1188 y lectura completa de la EEPROM verificados con una L3210 real (2026-12-19); direcciones, valores de reseteo y clave de escritura reutilizados de reinkpy-fix (AGPL-3.0-or-later, LeFZdev y colaboradores) con permiso explícito"
+
+[models.eeprom]
+rkey = 0x364A
+write_key = "Nbsjcbzb"
+read_len = 2
+write_len = 2
+mem_low = 0x0000
+mem_high = 0x07FF
+
+# Lista combinada de los contadores de residuos conocidos por reinkpy-fix para
+# este grupo de modelos (sus entradas "Waste counter" y "Waste counters (?)"),
+# en el mismo orden en que las combina su operación de reseteo. Oxidink escribe
+# solo los bytes cuyo valor actual difiere del objetivo y después relee y
+# verifica todas las direcciones de la lista.
+[models.waste_reset]
+description = "Todos los contadores de tinta residual conocidos (reinkpy-fix)"
+addresses = [
+    0x001C,
+    0x0034,
+    0x0035,
+    0x0036,
+    0x0037,
+    0x00FF,
+    0x002F,
+    0x0030,
+    0x0031,
+    0x0032,
+    0x0033,
+    0x00FC,
+    0x00FD,
+    0x00FE,
+]
+values = [
+    0x00,
+    0x00,
+    0x00,
+    0x5E,
+    0x5E,
+    0x5E,
+    0x00,
+    0x00,
+    0x00,
+    0x00,
+    0x00,
+    0x00,
+    0x00,
+    0x00,
+]
