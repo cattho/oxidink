@@ -1,0 +1,14 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Oxidink: obra basada en reinkpy y modificada para Oxidink. Véase LICENSE y NOTICE.
+
+[package]
+name = "oxidink-core"
+description = "Brand-agnostic core types, IEEE 1284 parsing and backend trait for Oxidink"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[lints]
+workspace = true

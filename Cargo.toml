@@ -1,0 +1,22 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Oxidink: obra basada en reinkpy y modificada para Oxidink. Véase LICENSE y NOTICE.
+
+[workspace]
+resolver = "3"
+members = [
+    "crates/core",
+    "crates/transport",
+    "crates/backend-epson",
+    "crates/models",
+    "crates/cli",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+license = "AGPL-3.0-or-later"
+authors = ["Oxidink contributors"]
+
+[workspace.lints.rust]
+unsafe_code = "forbid"

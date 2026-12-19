@@ -1,0 +1,14 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Oxidink: obra basada en reinkpy y modificada para Oxidink. Véase LICENSE y NOTICE.
+
+[package]
+name = "oxidink-transport"
+description = "Transport abstractions (USB via nusb and mock) for Oxidink"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[lints]
+workspace = true
