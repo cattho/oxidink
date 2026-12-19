@@ -10,10 +10,10 @@ escritorio está pensada principalmente para Windows; Linux y macOS también son
 compatibles gracias a que el transporte USB es multiplataforma.
 
 > **Estado: Fase 1 (solo lectura).** Hay una aplicación gráfica
-> (`oxidink-gui`) para usar con doble clic, sin comandos, y un comando de
-> consola equivalente (`oxidink detect [--json]`). Oxidink no escribe en la
-> impresora, no resetea contadores, no lee ni modifica la EEPROM y no envía
-> comandos de impresión.
+> (`oxidink-gui`) para usar con doble clic, sin comandos, y comandos de consola
+> equivalentes (`oxidink detect [--json]` y `oxidink status [--json]`). Oxidink
+> no escribe en la impresora, no resetea contadores, no lee ni modifica la
+> EEPROM y no envía comandos de impresión.
 
 ## Advertencias importantes
 
@@ -41,6 +41,7 @@ clic, sin comandos:
    `target\release\oxidink-gui.exe`.
 2. Enciende y conecta la impresora Epson por USB.
 3. Pulsa **Volver a buscar** si la conectaste después de abrir la aplicación.
+   La tarjeta muestra el modelo, el puerto y el estado básico del puerto USB.
 
 El ejecutable es portable y no necesita Rust instalado en el equipo donde se
 use. En Windows no hay que configurar reglas udev ni permisos de Linux: las
@@ -68,17 +69,39 @@ vía `usbprint` no reclama la interfaz ni toca el driver de impresión. En Linux
 `nusb` reclama temporalmente la interfaz de impresora y vuelve a enlazar el
 driver del kernel (`usblp`) al terminar.
 
+## Qué hace `oxidink status`
+
+`oxidink status` (Fase 1, solo lectura) detecta las impresoras Epson igual que
+`detect` y, para cada una, lee el estado básico del puerto:
+
+- En Windows usa primero el IOCTL de solo lectura
+  `IOCTL_USBPRINT_GET_LPT_STATUS` del driver `usbprint` instalado.
+- Como respaldo, y en Linux/macOS, usa `nusb` con la petición estándar USB
+  Printer Class `GET_PORT_STATUS` (transferencia de control **IN**,
+  `bRequest = 0x01`).
+- Interpreta el byte estándar: bit 3 sin error, bit 4 seleccionada (en línea) y
+  bit 5 sin papel. El byte crudo se muestra como `0x18`, por ejemplo.
+
+Es un estado básico: **no** da niveles de tinta, el contador de tinta residual
+ni errores detallados de mantenimiento de Epson, y no lee la EEPROM. Las
+operaciones `backup_eeprom` y `reset_waste_counter` siguen sin estar
+disponibles. Probado con una Epson L3210 Series (`04b8:1188`): en reposo
+devuelve `0x18`.
+
 ## Aplicación gráfica (sin comandos)
 
 `oxidink-gui` es una ventana de escritorio pensada para usar con doble clic,
 sin escribir comandos:
 
-- Al abrirse busca automáticamente impresoras Epson conectadas por USB.
+- Al abrirse busca automáticamente impresoras Epson conectadas por USB y lee su
+  estado básico (sin error, seleccionada y sin papel).
 - Muestra una tarjeta por impresora con el modelo, el fabricante, el puerto, el
-  ID USB y el estado; si una lectura falla, explica el motivo y ofrece una pista
-  según el sistema operativo.
-- El botón **Volver a buscar** repite la detección cuando conectes o enciendas la
-  impresora.
+  ID USB y el estado básico del puerto; si una lectura falla, explica el motivo
+  y ofrece una pista según el sistema operativo.
+- El estado mostrado es el estándar del puerto USB: no incluye niveles de tinta,
+  contadores ni errores detallados de Epson.
+- El botón **Volver a buscar** repite la detección y la lectura de estado cuando
+  conectes o enciendas la impresora.
 - La identificación IEEE 1284 completa se puede desplegar dentro de cada tarjeta.
 - Indica claramente que la Fase 1 es de solo lectura y que el reseteo de
   contadores (en fases futuras) no vacía las almohadillas.
@@ -125,13 +148,14 @@ oxidink detect
 
 ```text
 oxidink detect [--json]
+oxidink status [--json]
 ```
 
 | Opción | Descripción |
 | --- | --- |
 | `--json` | Muestra el resultado como un array JSON. |
 
-Códigos de salida: `0` si la detección termina (aunque no haya impresoras) y `1`
+Códigos de salida: `0` si la operación termina (aunque no haya impresoras) y `1`
 si falla la enumeración USB o la escritura de la salida.
 
 ### Salida esperada con una Epson L220
@@ -180,16 +204,57 @@ la cadena IEEE 1284 son ilustrativos):
 no hay impresoras Epson, `detect` imprime un mensaje y `detect --json` devuelve
 `[]`.
 
+### Salida esperada de `oxidink status`
+
+Ejemplo orientativo con una Epson en línea:
+
+```text
+$ oxidink status
+Impresoras Epson detectadas: 1
+
+Fabricante : EPSON
+Modelo     : EPSON L220 Series
+Puerto     : usb:001:004
+ID USB     : 04b8:XXXX
+Estado     : En línea, sin errores (0x18)
+```
+
+Si hay un problema, `Estado` muestra `Sin papel`, `Error` o `No seleccionada`
+según los bits estándar del puerto. Si el estado no se puede leer, aparece
+`No disponible: <detalle>` sin abortar el resto de impresoras. La versión JSON
+añade `raw_status`, `selected`, `not_error`, `paper_empty` y `error` (con
+`null` en los campos de estado si la lectura falla):
+
+```json
+[
+  {
+    "error": null,
+    "manufacturer": "EPSON",
+    "model": "EPSON L220 Series",
+    "not_error": true,
+    "paper_empty": false,
+    "port": "usb:001:004",
+    "product_id": 1,
+    "raw_status": 24,
+    "selected": true,
+    "vendor_id": 1208
+  }
+]
+```
+
+`raw_status` es el byte de estado en decimal (`24` = `0x18`).
+
 ## Permisos USB por sistema operativo
 
 ### Windows
 
-En Windows, Oxidink lee la identificación IEEE 1284 a través del driver
-`usbprint` que Windows instala con la impresora, usando el IOCTL de solo lectura
-`IOCTL_USBPRINT_GET_1284_ID`. No hace falta instalar nada, no se sustituye el
-driver de Epson y la impresión normal no se ve afectada. La impresora debe estar
-instalada en Windows (con su puerto USB Monitor); si no lo está o la lectura
-nativa falla, Oxidink intenta la vía USB genérica con `nusb`/WinUSB.
+En Windows, Oxidink lee la identificación IEEE 1284 y el estado básico a través
+del driver `usbprint` que Windows instala con la impresora, usando los IOCTL de
+solo lectura `IOCTL_USBPRINT_GET_1284_ID` e `IOCTL_USBPRINT_GET_LPT_STATUS`. No
+hace falta instalar nada, no se sustituye el driver de Epson y la impresión
+normal no se ve afectada. La impresora debe estar instalada en Windows (con su
+puerto USB Monitor); si no lo está o la lectura nativa falla, Oxidink intenta la
+vía USB genérica con `nusb`/WinUSB.
 
 Solo si ambas vías fallan y el error indica falta de acceso o de WinUSB, puedes
 instalar el driver WinUSB con [Zadig](https://zadig.akeo.ie/) para la interfaz
@@ -245,20 +310,22 @@ Linux, Windows y macOS.
 | --- | --- |
 | `crates/core` | Tipos comunes, errores, trait `PrinterBackend` y parser IEEE 1284. |
 | `crates/transport` | Trait `Transport`, `UsbTransport` (solo lectura) y `MockTransport`. |
-| `crates/usbprint` | Lectura nativa de la identificación IEEE 1284 en Windows (IOCTL de solo lectura de `usbprint`). |
-| `crates/backend-epson` | Backend Epson: `detect` sobre el transporte; el resto de operaciones devuelve `Unsupported`. |
-| `crates/models` | Base de datos TOML de modelos con serde; L220 y L5590 pendientes de verificación. |
-| `crates/cli` | Binario `oxidink` con `detect [--json]`. |
-| `crates/gui` | Aplicación gráfica `oxidink-gui` con egui/eframe: detección con un clic, solo lectura. |
+| `crates/usbprint` | Lectura nativa en Windows de la identificación IEEE 1284 y del estado del puerto (IOCTL de solo lectura de `usbprint`). |
+| `crates/backend-epson` | Backend Epson: `detect` y `read_status` estándar sobre el transporte; `backup_eeprom` y `reset_waste_counter` devuelven `Unsupported`. |
+| `crates/models` | Base de datos TOML de modelos con serde; L3210 con USB `04b8:1188` verificado y L220/L5590 pendientes de verificación. |
+| `crates/cli` | Binario `oxidink` con `detect [--json]` y `status [--json]`. |
+| `crates/gui` | Aplicación gráfica `oxidink-gui` con egui/eframe: detección, estado básico y solo lectura. |
 
 ## Seguridad y fases futuras
 
-La Fase 1 es estrictamente de solo lectura. Cualquier escritura futura (copia de
+La Fase 1 es estrictamente de solo lectura. `read_status` está implementado en
+el backend Epson mediante la petición estándar `GET_PORT_STATUS` (o el IOCTL de
+solo lectura equivalente en Windows). Cualquier escritura futura (copia de
 seguridad de EEPROM, reseteo de contadores, etc.) deberá cumplir las reglas de
 [`docs/SAFETY.md`](docs/SAFETY.md): copia de seguridad previa de la EEPROM,
 confirmación explícita del usuario y verificación posterior. Las operaciones
-`read_status`, `backup_eeprom` y `reset_waste_counter` ya existen en el trait
-`PrinterBackend`, pero devuelven `CoreError::Unsupported`.
+`backup_eeprom` y `reset_waste_counter` ya existen en el trait `PrinterBackend`,
+pero devuelven `CoreError::Unsupported`.
 
 ## Licencia y créditos
 
@@ -270,4 +337,5 @@ Daniel Gerber y colaboradores, y modificada para Oxidink. `NOTICE` reconoce
 también a otros proyectos de referencia (reinkpy-fix, ReInk y
 epson-printer-snmp). Oxidink no copia la base de datos de modelos, direcciones
 de memoria ni claves de escritura de esos proyectos; las entradas de L220 y
-L5590 están pendientes de verificación con hardware.
+L5590 están pendientes de verificación con hardware y de la L3210 solo se ha
+verificado con hardware su ID USB (`04b8:1188`), sin direcciones de contadores.

@@ -5,18 +5,25 @@ que deberá cumplir cualquier fase futura que escriba en una impresora.
 
 ## Fase 1: solo lectura
 
-La Fase 1 (la aplicación gráfica `oxidink-gui` y el comando
-`oxidink detect [--json]`) no modifica la impresora:
+La Fase 1 (la aplicación gráfica `oxidink-gui` y los comandos
+`oxidink detect [--json]` y `oxidink status [--json]`) no modifica la impresora:
 
-- Solo enumera dispositivos USB y lee la identificación IEEE 1284: en Windows,
+- Enumera dispositivos USB y lee la identificación IEEE 1284: en Windows,
   preferentemente mediante el IOCTL de solo lectura
   `IOCTL_USBPRINT_GET_1284_ID` del driver `usbprint` instalado (no reclama la
   interfaz ni sustituye el driver de impresión); como respaldo, y en Linux y
   macOS, mediante la petición estándar USB Printer Class `GET_DEVICE_ID`
   (transferencia de control IN, `bRequest = 0x00`).
+- Lee el estado básico del puerto: en Windows, preferentemente mediante el
+  IOCTL de solo lectura `IOCTL_USBPRINT_GET_LPT_STATUS` de `usbprint`; como
+  respaldo, y en Linux y macOS, mediante la petición estándar USB Printer Class
+  `GET_PORT_STATUS` (transferencia de control IN, `bRequest = 0x01`). Solo
+  interpreta el byte estándar del puerto: sin error, seleccionada/en línea y sin
+  papel. No obtiene niveles de tinta, el contador de tinta residual ni errores
+  detallados de mantenimiento de Epson.
 - No envía comandos D4/EJL, no imprime, no escribe en la EEPROM y no resetea
   contadores.
-- `PrinterBackend::read_status`, `backup_eeprom` y `reset_waste_counter` tienen
+- `PrinterBackend::backup_eeprom` y `reset_waste_counter` tienen
   implementaciones por defecto que devuelven `CoreError::Unsupported`; el
   backend de Epson no las sobrescribe.
 - En Linux, `nusb` puede desenlazar temporalmente el driver `usblp` para
